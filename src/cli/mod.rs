@@ -164,13 +164,16 @@ pub enum Invocation {
 /// Crate version, resolved at compile time from `CARGO_PKG_VERSION`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Consume the value of a value-taking option, rejecting another flag as
-/// the value: `--config --check` must not parse `"--check"` as the
-/// config path.
+/// Consume the value of a single-use option. Reject a repeat or another
+/// flag in place of the value.
 fn option_value(
     it: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
     flag: &str,
+    already_set: bool,
 ) -> Result<OsString, String> {
+    if already_set {
+        return Err(format!("error: {flag} may only be specified once"));
+    }
     match it.next() {
         None => Err(format!("error: {flag} requires a value")),
         Some(v) if v.as_encoded_bytes().starts_with(b"-") => Err(format!(
@@ -235,21 +238,21 @@ pub fn parse_args_from(
         "fetch" => {
             it.next();
             let mut path = None;
-            let mut protocol = SocketProtocol::Raw;
+            let mut protocol = None;
             let mut server_uid = None;
             while let Some(arg) = it.next() {
                 match arg.to_str() {
                     Some("--help" | "-h") => return Ok(Invocation::Help(Some("fetch".into()))),
                     Some("--protocol") => {
-                        let value = option_value(&mut it, "--protocol")?;
-                        protocol = match value.to_str() {
+                        let value = option_value(&mut it, "--protocol", protocol.is_some())?;
+                        protocol = Some(match value.to_str() {
                             Some("raw") => SocketProtocol::Raw,
                             Some("framed") => SocketProtocol::Framed,
                             _ => return Err("error: --protocol must be raw or framed".into()),
-                        };
+                        });
                     }
                     Some("--server-uid") => {
-                        let value = option_value(&mut it, "--server-uid")?;
+                        let value = option_value(&mut it, "--server-uid", server_uid.is_some())?;
                         server_uid = Some(
                             value
                                 .to_str()
@@ -275,6 +278,7 @@ pub fn parse_args_from(
                     }
                 }
             }
+            let protocol = protocol.unwrap_or_default();
             if protocol == SocketProtocol::Framed && server_uid.is_none() {
                 return Err("error: framed fetch requires --server-uid".into());
             }
@@ -293,7 +297,11 @@ pub fn parse_args_from(
             while let Some(a) = it.next() {
                 match a.to_str().unwrap_or("") {
                     "--config" => {
-                        config = Some(PathBuf::from(option_value(&mut it, "--config")?));
+                        config = Some(PathBuf::from(option_value(
+                            &mut it,
+                            "--config",
+                            config.is_some(),
+                        )?));
                     }
                     "--check" => check = true,
                     "--verify-keys" => verify_keys = true,
@@ -339,13 +347,21 @@ pub fn parse_args_from(
             while let Some(a) = it.next() {
                 match a.to_str().unwrap_or("") {
                     "--config" => {
-                        config = Some(PathBuf::from(option_value(&mut it, "--config")?));
+                        config = Some(PathBuf::from(option_value(
+                            &mut it,
+                            "--config",
+                            config.is_some(),
+                        )?));
                     }
                     "--recheck" => recheck = true,
                     "--unattended" | "--non-interactive" => unattended = true,
                     "--force" => force = true,
                     "--keys-dir" => {
-                        keys_dir = Some(PathBuf::from(option_value(&mut it, "--keys-dir")?));
+                        keys_dir = Some(PathBuf::from(option_value(
+                            &mut it,
+                            "--keys-dir",
+                            keys_dir.is_some(),
+                        )?));
                     }
                     "--help" | "-h" => return Ok(Invocation::Help(Some("setup".into()))),
                     _ => {
@@ -374,7 +390,11 @@ pub fn parse_args_from(
             while let Some(a) = it.next() {
                 match a.to_str().unwrap_or("") {
                     "--config" => {
-                        config = Some(PathBuf::from(option_value(&mut it, "--config")?));
+                        config = Some(PathBuf::from(option_value(
+                            &mut it,
+                            "--config",
+                            config.is_some(),
+                        )?));
                     }
                     "--help" | "-h" => return Ok(Invocation::Help(Some("cleanup".into()))),
                     _ => {
@@ -397,7 +417,11 @@ pub fn parse_args_from(
             while let Some(a) = it.next() {
                 match a.to_str().unwrap_or("") {
                     "--config" => {
-                        config = Some(PathBuf::from(option_value(&mut it, "--config")?));
+                        config = Some(PathBuf::from(option_value(
+                            &mut it,
+                            "--config",
+                            config.is_some(),
+                        )?));
                     }
                     "--bind" => bind = true,
                     "--allow-nonroot" => allow_nonroot = true,
@@ -743,5 +767,63 @@ mod tests {
         let err = parse(&["setup", "--keys-dir", "--force", "--config", "/e.json"]).unwrap_err();
         assert!(err.contains("--keys-dir"), "{err}");
         assert!(parse(&["exec", "--config"]).is_err());
+    }
+
+    #[test]
+    fn parse_rejects_repeated_value_options() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["exec", "--check", "--config", "a", "--config", "b"],
+                "--config",
+            ),
+            (&["setup", "--config", "a", "--config", "b"], "--config"),
+            (&["cleanup", "--config", "a", "--config", "b"], "--config"),
+            (&["--config", "a", "--config", "b"], "--config"),
+            (
+                &[
+                    "setup",
+                    "--config",
+                    "a",
+                    "--keys-dir",
+                    "a",
+                    "--keys-dir",
+                    "b",
+                ],
+                "--keys-dir",
+            ),
+            (
+                &["fetch", "--server-uid", "1", "--server-uid", "2", "socket"],
+                "--server-uid",
+            ),
+            (
+                &[
+                    "fetch",
+                    "--protocol",
+                    "framed",
+                    "--protocol",
+                    "raw",
+                    "socket",
+                ],
+                "--protocol",
+            ),
+            (
+                &[
+                    "fetch",
+                    "--protocol",
+                    "raw",
+                    "--protocol",
+                    "framed",
+                    "socket",
+                ],
+                "--protocol",
+            ),
+        ];
+        for (args, flag) in cases {
+            assert_eq!(
+                parse(args).unwrap_err(),
+                format!("error: {flag} may only be specified once"),
+                "{args:?}"
+            );
+        }
     }
 }

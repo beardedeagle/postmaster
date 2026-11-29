@@ -126,7 +126,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   User lookup refuses option-like names and separates the username operand.
 - Validates daemon configuration at the root and nested credential
   mappings. Startup rejects relative socket and key-file paths, symlinked
-  socket parents, and empty credentials.
+  socket parents, and empty credentials. Binding also rejects paths that
+  resolve to the same socket entry.
 - Applies a configured `peer_user` ACL independently of
   `--allow-nonroot`. Socket permissions use a bind-time umask on Linux
   and macOS, with the prior mask restored immediately afterward.
@@ -141,6 +142,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and strict unknown-field handling. Tested examples exercise the parser
   and guard schema agreement. Contradictory `--check --verify-keys` and
   `--recheck --force` combinations fail instead of ignoring a flag.
+- Requires a nonempty Keychain service name and rejects repeated
+  `--config`, `--keys-dir`, `--protocol`, and `--server-uid` options.
 - Provides `postmaster exec --verify-keys` to check decryption before
   launching with keys that may be stale after rotation.
 - Provides interactive and unattended `postmaster setup` workflows.
@@ -160,7 +163,7 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Uses registry dependencies including base64 0.23.1, ecies 0.2.14,
   serde 1.0.229, serde_json 1.0.154, zeroize 1.9.2, rustix 1.1.6, and
   libc 0.2.191. AES-GCM 0.11.1 handles bundle authentication.
-- Requires Rust 1.100.0 or newer. Release builds use LTO, stripped symbols,
+- Requires Rust 1.100.1 or newer. Release builds use LTO, stripped symbols,
   overflow checks, and `panic = "abort"`.
 - Provides a Nix package and overlay with rust-overlay for toolchain
   selection and a committed flake lockfile for input revisions.

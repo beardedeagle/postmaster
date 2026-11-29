@@ -6,7 +6,7 @@ mod temp_dir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use postmaster::exec_config::ExecConfig;
+use postmaster::exec_config::{CredentialSocket, ExecConfig};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -160,8 +160,46 @@ fn exec_check_rejects_path_like_credential_source_names() {
 }
 
 #[test]
-fn docs_exec_schema_covers_every_exec_config_field() {
-    use serde::de::{self, Deserialize, Deserializer, Visitor};
+fn exec_check_requires_nonempty_keychain_service() {
+    let dir = tmpdir("keychain-service");
+    let cfg = dir.join("exec.json");
+    for service in ["", "postmaster"] {
+        let config = serde_json::json!({
+            "mode": "env",
+            "keys": [{"keychain": service}],
+            "env_files": [".env"]
+        });
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        let out = run_check(&cfg);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !service.is_empty(), "{stderr}");
+        if service.is_empty() {
+            assert!(
+                stderr.contains("Keychain service name must not be empty"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn docs_exec_schema_covers_config_and_socket_fields() {
+    let raw = std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_schema_fields::<ExecConfig>(&schema);
+
+    let socket_ref = schema["properties"]["sockets"]["additionalProperties"]["$ref"]
+        .as_str()
+        .and_then(|reference| reference.strip_prefix('#'))
+        .expect("socket entries must reference a local schema");
+    let socket_schema = schema
+        .pointer(socket_ref)
+        .expect("socket schema must exist");
+    assert_schema_fields::<CredentialSocket>(socket_schema);
+}
+
+fn assert_schema_fields<T: serde::de::DeserializeOwned>(schema: &serde_json::Value) {
+    use serde::de::{self, Deserializer, Visitor};
     use std::collections::BTreeSet;
 
     // Capture the field names provided by Serde's derived struct deserializer.
@@ -192,12 +230,11 @@ fn docs_exec_schema_covers_every_exec_config_field() {
         }
     }
 
+    let type_name = std::any::type_name::<T>();
     let mut fields = None;
-    assert!(ExecConfig::deserialize(CaptureFields(&mut fields)).is_err());
-    let fields = fields.expect("ExecConfig must deserialize as a named struct");
+    assert!(T::deserialize(CaptureFields(&mut fields)).is_err());
+    let fields = fields.unwrap_or_else(|| panic!("{type_name} must deserialize as a named struct"));
 
-    let raw = std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap();
-    let schema: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     let properties = schema
         .get("properties")
         .and_then(serde_json::Value::as_object)
@@ -207,10 +244,12 @@ fn docs_exec_schema_covers_every_exec_config_field() {
             .keys()
             .map(String::as_str)
             .collect::<BTreeSet<_>>(),
-        fields.iter().copied().collect::<BTreeSet<_>>()
+        fields.iter().copied().collect::<BTreeSet<_>>(),
+        "schema field names for {type_name}"
     );
     assert_eq!(
         schema.get("additionalProperties"),
-        Some(&serde_json::Value::Bool(false))
+        Some(&serde_json::Value::Bool(false)),
+        "additionalProperties for {type_name}"
     );
 }

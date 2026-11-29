@@ -95,7 +95,7 @@ pub enum KeySourceSpec {
     Credential(String),
     /// Read from a local file path (must not be in the Nix store).
     File(PathBuf),
-    /// Read from macOS Keychain (terminal, macOS only).
+    /// Read from a nonempty macOS Keychain service name (terminal, macOS only).
     Keychain(String),
     /// Read the required adapters' private-key variables from the environment.
     Environment,
@@ -264,6 +264,9 @@ fn validate_key_sources(specs: &[KeySourceSpec]) -> Result<(), String> {
     for spec in specs {
         match spec {
             KeySourceSpec::Credential(name) => validate_credential_source_name(name)?,
+            KeySourceSpec::Keychain(service) if service.is_empty() => {
+                return Err("Keychain service name must not be empty".into());
+            }
             KeySourceSpec::File(path) if path.starts_with("/nix/store") => {
                 return Err(format!(
                     "{}: refusing plaintext private keys from the world-readable Nix store",

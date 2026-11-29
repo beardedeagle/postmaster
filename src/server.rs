@@ -787,20 +787,41 @@ fn bind_in_directory(dir: &OwnedFd, name: &std::ffi::OsStr) -> Result<UnixListen
 /// a vector of `(UnixListener, path)` pairs ready for serving (the entry
 /// is re-looked-up by the caller).
 /// Call during single-threaded startup: bind mode temporarily changes umask and cwd.
+///
+/// # Errors
+///
+/// Return an error if configured endpoints alias the same socket entry or
+/// the listeners cannot be bound or adopted.
 pub fn acquire_listeners(
     cfg: &Config,
     bind: bool,
     peer_uids: &std::collections::HashMap<PathBuf, Option<u32>>,
 ) -> Result<Vec<(UnixListener, PathBuf)>, String> {
     if bind {
+        use rustix::fs::{AtFlags, FileType, statat};
+
         validate_socket_domains(cfg, peer_uids, rustix::process::geteuid().as_raw())?;
         let am_root = rustix::process::geteuid().is_root();
+        let mut bound = std::collections::HashMap::<_, &Path>::new();
         let mut out = Vec::new();
         for path in cfg.credentials.keys() {
             let expected = peer_uids.get(path).copied().flatten();
             let parent = path.parent().ok_or("socket requires a parent directory")?;
             let name = path.file_name().ok_or("socket requires a file name")?;
             let dir_fd = open_socket_parent(parent, expected)?;
+            // Check the directory entry, since a listener fd refers to the socket itself.
+            let previous = match statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => bound.get(&(stat.st_dev, stat.st_ino)),
+                Err(rustix::io::Errno::NOENT) => None,
+                Err(e) => return Err(format!("{}: stat socket entry: {e}", path.display())),
+            };
+            if let Some(previous) = previous {
+                return Err(format!(
+                    "{} and {} refer to the same socket entry",
+                    previous.display(),
+                    path.display()
+                ));
+            }
             // The parent directory is the filesystem half of the ACL:
             // owned by the consumer's user, execute-only-for-owner, so
             // only that user (and root) can even reach the socket. Only
@@ -811,7 +832,7 @@ pub fn acquire_listeners(
                 rustix::fs::fchmod(&dir_fd, rustix::fs::Mode::from_bits_truncate(0o500))
                     .map_err(|e| format!("{}: fchmod: {e}", parent.display()))?;
             }
-            let _ = rustix::fs::unlinkat(&dir_fd, name, rustix::fs::AtFlags::empty());
+            let _ = rustix::fs::unlinkat(&dir_fd, name, AtFlags::empty());
             // connect(2) needs write on the socket inode; the reachability
             // gate is the 0500 parent dir plus the peer-credential check.
             let mode = if expected.is_some() { 0o666 } else { 0o600 };
@@ -822,6 +843,12 @@ pub fn acquire_listeners(
                     UmaskGuard::around_bind(rustix::fs::Mode::from_bits_truncate(mode));
                 bind_in_directory(&dir_fd, name).map_err(|e| format!("{}: {e}", path.display()))?
             };
+            let stat = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| format!("{}: stat bound socket entry: {e}", path.display()))?;
+            if !FileType::from_raw_mode(stat.st_mode).is_socket() {
+                return Err(format!("{}: bound entry is not a socket", path.display()));
+            }
+            bound.insert((stat.st_dev, stat.st_ino), path);
             out.push((l, path.clone()));
         }
         return Ok(out);
@@ -1345,6 +1372,72 @@ mod tests {
         assert!(bind_in_directory(&fd, std::ffi::OsStr::new("cred.sock")).is_err());
         assert_eq!(std::env::current_dir().unwrap(), cwd);
         drop(listener);
+    }
+
+    #[test]
+    fn socket_bind_rejects_duplicate_endpoints_and_replaces_stale_sockets() {
+        const CHILD: &str = "POSTMASTER_TEST_SOCKET_ENDPOINTS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::tests::socket_bind_rejects_duplicate_endpoints_and_replaces_stale_sockets",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let dir = crate::test_util::temp_dir::TestDir::new("socket-endpoints");
+        let parent = dir.join("real/sub");
+        fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink("real", dir.join("alias")).unwrap();
+        let first = parent.join("first.sock");
+        let alias = dir.join("alias/sub/first.sock");
+        let other = dir.join("alias/sub/other.sock");
+        let entry = Entry {
+            env_file: dir.join(".env"),
+            key: "KEY".into(),
+            env_file_sha256: Vec::new(),
+            peer_user: None,
+            protocol: SocketProtocol::Raw,
+        };
+        let bind_pair = |second: &Path| {
+            let cfg = Config {
+                keys: KeysSource::File(dir.join(".env.keys")),
+                credentials: [
+                    (first.clone(), entry.clone()),
+                    (second.into(), entry.clone()),
+                ]
+                .into(),
+            };
+            acquire_listeners(&cfg, true, &std::collections::HashMap::new())
+        };
+
+        if !crate::test_util::root_has_trusted_owner() {
+            assert!(bind_pair(&alias).unwrap_err().contains("untrusted user"));
+            return;
+        }
+        let err = bind_pair(&alias).unwrap_err();
+        assert!(err.contains("same socket entry"), "{err}");
+        assert!(err.contains(first.to_str().unwrap()), "{err}");
+        assert!(err.contains(alias.to_str().unwrap()), "{err}");
+
+        // The first bind from the failed startup leaves a stale socket on this path.
+        assert!(fs::symlink_metadata(&first).is_ok());
+        let listeners = bind_pair(&other).unwrap();
+        assert_eq!(listeners.len(), 2);
+        for (listener, path) in &listeners {
+            listener.set_nonblocking(true).unwrap();
+            let _client = UnixStream::connect(path).unwrap();
+            assert!(
+                listener.accept().is_ok(),
+                "{} did not reach its listener",
+                path.display()
+            );
+        }
     }
 
     #[test]

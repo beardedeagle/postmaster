@@ -15,6 +15,9 @@ $ postmaster --version
 $ postmaster --help
 ```
 
+Specify each of `--config`, `--keys-dir`, `--protocol`, and `--server-uid`
+at most once per invocation.
+
 ## Global flags
 
 | Flag | Description |
@@ -70,7 +73,8 @@ a parent; root-only entries and `peer_user` resolving to uid 0 share a domain.
 The directory walk pins each component before creation, ownership changes,
 unlinking, and binding. It checks ancestor ownership, writable modes, and macOS
 ACL grants. Trusted intermediate aliases remain supported; a symlink as the
-final socket parent is refused.
+final socket parent is refused. Each configured path must bind a distinct
+socket entry. Binding fails if two paths resolve to the same entry.
 
 `protocol` selects `raw` or `framed` for that socket. It defaults to `raw`,
 which sends only credential bytes for systemd's `LoadCredential=` socket
