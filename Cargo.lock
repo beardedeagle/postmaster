@@ -218,9 +218,9 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "ecies"
-version = "0.2.14"
+version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7789c0aca3f3a992a12684c7a1089235faf38e399c7340a523f71bb4790f6e8b"
+checksum = "ef624bdea8e1b1212f511ca746142eaac6da462abb289105eaca481f59bb8108"
 dependencies = [
  "aes-gcm",
  "getrandom 0.2.17",
@@ -715,9 +715,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.1"
+version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
+checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
 dependencies = [
  "cfg-if",
  "cpufeatures",
