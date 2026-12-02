@@ -26,6 +26,7 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.outputHashes."ecies-0.3.0" = "sha256-Fk6O0qfXNLoYOnGm4mjS/tsGJDH34c33YoYaPbkkJ4Q=";
 
   meta = {
     description = cargoToml.package.description;

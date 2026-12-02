@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::exec_config::{ExecConfig, KeySourceSpec};
+use crate::exec_config::{ExecConfig, KeySourceSpec, validate_key_file_path};
 use crate::server::log;
 
 mod cleanup;
@@ -141,6 +141,7 @@ fn ensure_keys_file(path: &Path, force: bool, unattended: bool) -> Result<(), St
         open_secrets_dir, replace_file, validate_directory_path, validate_projection,
     };
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+    validate_key_file_path(path)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -356,6 +357,7 @@ fn verify_key_sources(cfg: &ExecConfig, wanted: &[String]) -> Result<(), String>
                 super::load::open_private_file(&path)?;
             }
             KeySourceSpec::File(path) => {
+                validate_key_file_path(path)?;
                 if path.starts_with("/nix/store") {
                     return Err(format!(
                         "{}: refusing plaintext private keys from the world-readable Nix store",

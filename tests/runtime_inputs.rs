@@ -115,7 +115,7 @@ fn config_and_bundle_fifos_fail_without_waiting_for_a_writer() {
     let dir = common::tmpdir("regular-launch-inputs");
     let fifo = dir.join("fifo");
     assert!(
-        Command::new("mkfifo")
+        Command::new("/usr/bin/mkfifo")
             .arg(&fifo)
             .status()
             .unwrap()

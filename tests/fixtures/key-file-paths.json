@@ -1,0 +1,11 @@
+[
+  ["/nix/store", true],
+  ["/nix/store/example/.env.keys", true],
+  ["//nix/store/example/.env.keys", true],
+  ["/nix//store/example/.env.keys", true],
+  ["/nix/./store/example/.env.keys", true],
+  ["/./nix/store", true],
+  ["/nix/storefoo/.env.keys", false],
+  ["/nix/store\n", false],
+  ["nix/store/.env.keys", false]
+]

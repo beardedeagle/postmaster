@@ -18,8 +18,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   values; UTF-8 entries must decode successfully.
 - Binds each bundle ciphertext to its entry name with AES-GCM AAD under
   the `ecies-secp256k1-hkdf-sha256-aes-256-gcm-entry-aad` suite.
-  Postmaster owns the envelope decoder and uses released ECIES curve/HKDF
-  helpers and RustCrypto AES-GCM with key-schedule zeroization.
+  Postmaster uses zeroizing key exchange from a pinned `ecies` 0.3.0 revision,
+  RustCrypto AES-GCM with key-schedule zeroization, and a zeroizing plaintext
+  buffer in its envelope decoder.
 - Uses an exhaustive `KeyNaming` enum for dotenv and bundle adapter
   dispatch. The key ring admits only the namespaces required by the
   configured inputs.
@@ -144,6 +145,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--recheck --force` combinations fail instead of ignoring a flag.
 - Requires a nonempty Keychain service name and rejects repeated
   `--config`, `--keys-dir`, `--protocol`, and `--server-uid` options.
+- Rejects empty or NUL-containing key-file paths during shape validation
+  for the first key source and before accessing a later file source.
 - Provides `postmaster exec --verify-keys` to check decryption before
   launching with keys that may be stale after rotation.
 - Provides interactive and unattended `postmaster setup` workflows.
@@ -160,8 +163,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Monitor tests live beside the monitor module and run fork-based cases in
   isolated processes. Adapter mapping tests live with the adapters, and
   binary conformance tests cover each launch mode.
-- Uses registry dependencies including base64 0.23.1, ecies 0.2.14,
-  serde 1.0.229, serde_json 1.0.154, zeroize 1.9.2, rustix 1.1.6, and
+- Uses registry dependencies including base64 0.23.1, serde 1.0.229,
+  serde_json 1.0.154, zeroize 1.9.2, rustix 1.1.6, and
   libc 0.2.191. AES-GCM 0.11.1 handles bundle authentication.
 - Requires Rust 1.100.1 or newer. Release builds use LTO, stripped symbols,
   overflow checks, and `panic = "abort"`.

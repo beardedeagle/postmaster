@@ -74,6 +74,7 @@ it fails if operator input is required. Required Keychain accounts are\n\
 deduplicated before prompting, preserving first-seen input order.\n\
 The access check follows runtime source selection and file custody rules.\n\
 Execution parses the key material when it loads the selected source.\n\
+Use postmaster exec --verify-keys to check decryption before launch.\n\
 Credentials mode validates configuration without provisioning private keys.\n\n\
 OPTIONS:\n  \
 --config <path>   Exec config JSON (required)\n  \

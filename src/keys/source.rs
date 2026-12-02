@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::adapter::KeyNaming;
-use crate::exec_config::KeySourceSpec;
+use crate::exec_config::{KeySourceSpec, validate_key_file_path};
 use crate::keys::KeyRing;
 
 /// Read systemd's credential directory, rejecting a set but invalid path.
@@ -73,6 +73,7 @@ pub fn load_ring(
                 }
             }
             KeySourceSpec::File(p) => {
+                validate_key_file_path(p)?;
                 if p.starts_with("/nix/store") {
                     return Err(format!(
                         "{}: refusing plaintext private keys from the world-readable Nix store",

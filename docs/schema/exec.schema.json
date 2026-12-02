@@ -222,7 +222,7 @@
             "file": {
               "type": "string",
               "not": {
-                "pattern": "^/nix/store(/|$)"
+                "pattern": "^/+(?:\\./+)*nix/+(?:\\./+)*store(?:/|(?![\\s\\S]))"
               }
             }
           }

@@ -21,7 +21,7 @@ pub(crate) fn decrypt(secret: &[u8], envelope: &[u8], aad: &[u8]) -> Option<Zero
     let (tag, ciphertext) = payload.split_at_checked(16)?;
     let secret = ecies::SecretKey::parse_slice(secret).ok()?;
     let ephemeral = ecies::PublicKey::parse_slice(ephemeral, None).ok()?;
-    let key = Zeroizing::new(ecies::utils::decapsulate(&ephemeral, &secret, false).ok()?);
+    let key: Zeroizing<_> = ecies::utils::decapsulate(&ephemeral, &secret, false).ok()?;
     let cipher = Cipher::new_from_slice(&key[..]).ok()?;
     let nonce = Nonce::<Cipher>::try_from(nonce).ok()?;
     let tag = Tag::<Cipher>::try_from(tag).ok()?;
