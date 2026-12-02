@@ -227,9 +227,9 @@ Each entry in `keys` is one externally-tagged JSON shape:
 | `{"keychain": "<service>"}` | macOS keychain (the default keychain search list). Requires a nonempty service name. Reads one generic-password item per required account derived from `env_files` and `bundle_files`. Other platforms return "only available on macOS". |
 | `"environment"` | The unit-variant source — note it is a bare JSON string, not an object, because it carries no data. Reads `DOTENV_PRIVATE_KEY*` (and `POSTMASTER_KEY` when `bundle_files` are configured) straight from postmaster's own process environment. |
 
-A key-file path must be nonempty and contain no NUL bytes. `exec --check`
-validates the path when the file is the first key source. Setup and
-execution validate other key-file paths when they reach them.
+A key-file path must be nonempty and contain no NUL bytes. The JSON Schema
+and `exec --check` validate the path when the file is the first key source.
+Setup and execution validate other key-file paths when they reach them.
 
 **Bundle key variable.** With `bundle_files` configured, the ring admits
 `POSTMASTER_KEY` material in the same sources: comma-separated rotation

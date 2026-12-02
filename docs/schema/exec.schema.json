@@ -14,6 +14,17 @@
     "keys": {
       "type": "array",
       "default": [],
+      "prefixItems": [
+        {
+          "$ref": "#/$defs/key_source",
+          "properties": {
+            "file": {
+              "minLength": 1,
+              "not": { "pattern": "\\u0000" }
+            }
+          }
+        }
+      ],
       "items": {
         "$ref": "#/$defs/key_source"
       }

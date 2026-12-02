@@ -1,4 +1,4 @@
-"""Check the exec schema's Nix-store rule with the CLI's key-file path fixtures."""
+"""Check the exec schema's key-file path rules."""
 
 import json
 import re
@@ -9,7 +9,8 @@ test_dir = Path(__file__).resolve().parent
 schema = json.loads(
     (test_dir.parent / "docs/schema/exec.schema.json").read_text(encoding="utf-8")
 )
-source_ref = schema["properties"]["keys"]["items"]["$ref"]
+key_sources = schema["properties"]["keys"]
+source_ref = key_sources["items"]["$ref"]
 sources = schema["$defs"][source_ref.removeprefix("#/$defs/")]["oneOf"]
 file_schema = next(
     source["properties"]["file"]
@@ -26,4 +27,15 @@ for path, in_store in cases:
         action = "reject" if in_store else "accept"
         raise AssertionError(f"Exec schema must {action} key-file path {path!r}")
 
-print(f"Exec schema: {len(cases)} key-file path cases pass")
+primary = key_sources["prefixItems"][0]
+if primary["$ref"] != source_ref or len(key_sources["prefixItems"]) != 1:
+    raise AssertionError("Only the first key source has additional path rules")
+primary_path = primary["properties"]["file"]
+contains_nul = re.compile(primary_path["not"]["pattern"])
+primary_cases = [("", False), ("keys\0file", False), ("relative\n", True)]
+for path, expected in primary_cases:
+    allowed = len(path) >= primary_path["minLength"] and not contains_nul.search(path)
+    if allowed != expected:
+        raise AssertionError(f"Unexpected schema result for first key-file path {path!r}")
+
+print(f"Exec schema: {len(cases) + len(primary_cases)} key-file path cases pass")
