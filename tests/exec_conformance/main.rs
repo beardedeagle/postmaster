@@ -86,7 +86,7 @@ fn run_exec(config: &Path, sh: &str, envs: &[(&str, &str)]) -> std::process::Out
     c.args(["exec", "--config"])
         .arg(config)
         .args(["--", "/bin/sh", "-c", sh])
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", common::system_tool_path())
         // Hermeticity: an ambient SECRET/PLAIN/A/GOOD/BAD/SECRET_GOOD in the test
         // runner's own environment would flip the precedence-test outcomes below, since
         // these are exactly the value-variable names the suite asserts on.

@@ -186,11 +186,12 @@ fn exec_and_recheck_validate_fallback_key_file_when_reached() {
                 std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600))
                     .unwrap();
             }
+            let postmaster = env!("CARGO_BIN_EXE_postmaster");
             for (command, args) in [
                 ("setup", &["--recheck"][..]),
-                ("exec", &["--verify-keys", "--", "/usr/bin/true"][..]),
+                ("exec", &["--verify-keys", "--", postmaster, "help"][..]),
             ] {
-                let out = Command::new(env!("CARGO_BIN_EXE_postmaster"))
+                let out = Command::new(postmaster)
                     .args([command, "--config"])
                     .arg(&cfg)
                     .args(args)

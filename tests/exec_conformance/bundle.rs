@@ -97,6 +97,8 @@ fn exec_private_key_variables_are_not_inherited() {
     );
     let bundle = write_bundle(&d, &[("SECRET", "from-bundle")]);
     let keys = write_keys(&d, true);
+    let tool_path = common::system_tool_path();
+    let child_path = format!("/postmaster-test-path:{}", tool_path.to_string_lossy());
     for (mode, file_source) in [
         ("env", false),
         ("env", true),
@@ -130,7 +132,7 @@ fn exec_private_key_variables_are_not_inherited() {
             }
             [ "$DOTENV_PRIVATE_KEYFOO" = keep-dotenv ] &&
             [ "$POSTMASTER_KEYFOO" = keep-bundle ] &&
-            [ "$HOME" = /postmaster-test-home ] && [ "$PATH" = /usr/bin:/bin ] || exit 43
+            [ "$HOME" = /postmaster-test-home ] && [ "$PATH" = "$EXPECTED_PATH" ] || exit 43
         "#;
         let projection_checks = match mode {
             "env" => r#"[ "$SECRET" = from-bundle ] && [ "$PLAIN" = from-env ]"#,
@@ -154,7 +156,8 @@ fn exec_private_key_variables_are_not_inherited() {
                 ("DOTENV_PRIVATE_KEYFOO", "keep-dotenv"),
                 ("POSTMASTER_KEYFOO", "keep-bundle"),
                 ("HOME", "/postmaster-test-home"),
-                ("PATH", "/usr/bin:/bin"),
+                ("PATH", &child_path),
+                ("EXPECTED_PATH", &child_path),
                 ("SECRET_FILE", "/dev/null"),
                 ("PLAIN_FILE", "/dev/null"),
                 ("CREDENTIALS_DIRECTORY", secrets.to_str().unwrap()),

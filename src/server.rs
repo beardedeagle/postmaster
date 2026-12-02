@@ -476,7 +476,12 @@ pub fn harden_process() {
     }
 }
 
-/// Resolve a user name to a uid without getpwnam FFI.
+/// Resolve a user name to a UID using the platform's verified `id` command.
+///
+/// # Errors
+///
+/// Returns an error if the name is empty or starts with `-`, the command
+/// cannot be verified or run successfully, or its output is not a numeric UID.
 pub fn uid_of(name: &str) -> Result<u32, String> {
     if name.is_empty() || name.starts_with('-') {
         return Err(format!("peer_user {name:?}: expected a user name"));
@@ -495,7 +500,14 @@ pub fn uid_of(name: &str) -> Result<u32, String> {
     };
     #[cfg(not(target_os = "macos"))]
     let id = verified_id_binary()?;
-    let out = std::process::Command::new(&id)
+    let mut command = std::process::Command::new(&id);
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // A multicall target such as NixOS Coreutils dispatches by argv[0].
+        command.arg0("id");
+    }
+    let out = command
         .args(["-u", "--", name])
         .output()
         .map_err(|e| format!("{}: {e}", id.display()))?;
