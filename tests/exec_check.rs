@@ -275,7 +275,7 @@ fn docs_exec_schema_covers_config_and_socket_fields() {
 }
 
 #[test]
-fn docs_exec_schema_preserves_mode_and_identifier_constraints() {
+fn docs_exec_schema_preserves_mode_constraints() {
     let raw = std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap();
     let schema: serde_json::Value = serde_json::from_slice(&raw).unwrap();
 
@@ -287,10 +287,6 @@ fn docs_exec_schema_preserves_mode_and_identifier_constraints() {
         .collect();
     modes.sort_unstable();
     assert_eq!(modes, ["credentials", "env", "files"]);
-    assert_eq!(
-        schema["$defs"]["identifier"]["pattern"],
-        "^[A-Za-z_][A-Za-z0-9_]*$"
-    );
 
     let files_mode = schema["allOf"]
         .as_array()

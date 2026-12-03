@@ -1,4 +1,4 @@
-"""Check the exec schema's key-file path rules."""
+"""Check the exec schema's key-file path and identifier rules."""
 
 import json
 import re
@@ -39,3 +39,19 @@ for path, expected in primary_cases:
         raise AssertionError(f"Unexpected schema result for first key-file path {path!r}")
 
 print(f"Exec schema: {len(cases) + len(primary_cases)} key-file path cases pass")
+
+identifier_pattern = re.compile(schema["$defs"]["identifier"]["pattern"], re.ASCII)
+identifier_cases = [
+    ("_", True),
+    ("Db_key9", True),
+    ("", False),
+    ("9KEY", False),
+    ("KEY-", False),
+    ("KEY NAME", False),
+    ("Démo", False),
+]
+for identifier, expected in identifier_cases:
+    if bool(identifier_pattern.search(identifier)) != expected:
+        raise AssertionError(f"Unexpected schema result for identifier {identifier!r}")
+
+print(f"Exec schema: {len(identifier_cases)} identifier cases pass")
