@@ -82,6 +82,13 @@ fn wrapped_base64_ciphertext_decrypts() {
 }
 
 fn run_exec(config: &Path, sh: &str, envs: &[(&str, &str)]) -> std::process::Output {
+    exec_command(config, sh)
+        .envs(envs.iter().copied())
+        .output()
+        .unwrap()
+}
+
+fn exec_command(config: &Path, sh: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_postmaster"));
     c.args(["exec", "--config"])
         .arg(config)
@@ -112,10 +119,7 @@ fn run_exec(config: &Path, sh: &str, envs: &[(&str, &str)]) -> std::process::Out
             c.env_remove(name);
         }
     }
-    for (k, v) in envs {
-        c.env(k, v);
-    }
-    c.output().unwrap()
+    c
 }
 
 fn write_config(dir: &Path, json: &str) -> std::path::PathBuf {

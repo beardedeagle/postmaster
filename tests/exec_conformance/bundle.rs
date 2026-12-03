@@ -7,9 +7,11 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt as _;
 
 use crate::common;
-use crate::{run_exec, write_config};
+use crate::{exec_command, run_exec, write_config};
 
 /// Encrypt `value` for the shared test key with AAD = the entry name,
 /// exactly as the bundle adapter's suite requires.
@@ -97,8 +99,9 @@ fn exec_private_key_variables_are_not_inherited() {
     );
     let bundle = write_bundle(&d, &[("SECRET", "from-bundle")]);
     let keys = write_keys(&d, true);
-    let tool_path = common::system_tool_path();
-    let child_path = format!("/postmaster-test-path:{}", tool_path.to_string_lossy());
+    // Include a non-UTF-8 entry so the shell compares the override byte for byte.
+    let mut child_path = OsString::from_vec(b"/postmaster-test-path-\xff:".to_vec());
+    child_path.push(common::system_tool_path());
     for (mode, file_source) in [
         ("env", false),
         ("env", true),
@@ -143,10 +146,8 @@ fn exec_private_key_variables_are_not_inherited() {
             _ => unreachable!(),
         };
         let sh = format!("{sh}{projection_checks}");
-        let out = run_exec(
-            &cfg,
-            &sh,
-            &[
+        let out = exec_command(&cfg, &sh)
+            .envs([
                 ("DOTENV_PRIVATE_KEY", common::TEST_SK_HEX),
                 ("DOTENV_PRIVATE_KEY_PRODUCTION", common::TEST_SK_HEX),
                 ("POSTMASTER_KEY", common::TEST_SK_HEX),
@@ -156,13 +157,14 @@ fn exec_private_key_variables_are_not_inherited() {
                 ("DOTENV_PRIVATE_KEYFOO", "keep-dotenv"),
                 ("POSTMASTER_KEYFOO", "keep-bundle"),
                 ("HOME", "/postmaster-test-home"),
-                ("PATH", &child_path),
-                ("EXPECTED_PATH", &child_path),
                 ("SECRET_FILE", "/dev/null"),
                 ("PLAIN_FILE", "/dev/null"),
                 ("CREDENTIALS_DIRECTORY", secrets.to_str().unwrap()),
-            ],
-        );
+            ])
+            .env("PATH", &child_path)
+            .env("EXPECTED_PATH", &child_path)
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "mode:{mode}, file_source:{file_source}, stderr: {}",
