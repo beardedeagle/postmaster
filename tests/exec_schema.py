@@ -1,4 +1,4 @@
-"""Check the exec schema's key-file path and identifier rules."""
+"""Check the exec schema's key-file path, identifier, and credential name rules."""
 
 import json
 import re
@@ -40,7 +40,9 @@ for path, expected in primary_cases:
 
 print(f"Exec schema: {len(cases) + len(primary_cases)} key-file path cases pass")
 
-identifier_pattern = re.compile(schema["$defs"]["identifier"]["pattern"], re.ASCII)
+identifier_schema = schema["$defs"]["identifier"]
+identifier_pattern = re.compile(identifier_schema["pattern"], re.ASCII)
+reserved_pattern = re.compile(identifier_schema["not"]["pattern"], re.ASCII)
 identifier_cases = [
     ("_", True),
     ("Db_key9", True),
@@ -49,9 +51,37 @@ identifier_cases = [
     ("KEY-", False),
     ("KEY NAME", False),
     ("Démo", False),
+    ("DOTENV_PRIVATE_KEY", False),
+    ("DOTENV_PRIVATE_KEY_PRODUCTION", False),
+    ("POSTMASTER_KEY", False),
+    ("POSTMASTER_KEY_STAGING", False),
+    ("POSTMASTER_KEYBOARD", True),
 ]
 for identifier, expected in identifier_cases:
-    if bool(identifier_pattern.search(identifier)) != expected:
+    allowed = bool(identifier_pattern.search(identifier)) and not reserved_pattern.search(identifier)
+    if allowed != expected:
         raise AssertionError(f"Unexpected schema result for identifier {identifier!r}")
 
 print(f"Exec schema: {len(identifier_cases)} identifier cases pass")
+
+credential_schema = schema["$defs"]["credential_name"]
+credential_pattern = re.compile(credential_schema["pattern"])
+credential_cases = [
+    ("service.keys", True),
+    ("DOTENV_PRIVATE_KEY", True),
+    ("", False),
+    (".", False),
+    ("..", False),
+    ("dir/keys", False),
+    ("keys\0file", False),
+]
+for credential, expected in credential_cases:
+    allowed = (
+        len(credential) >= credential_schema["minLength"]
+        and credential not in credential_schema["not"]["enum"]
+        and bool(credential_pattern.search(credential))
+    )
+    if allowed != expected:
+        raise AssertionError(f"Unexpected schema result for credential name {credential!r}")
+
+print(f"Exec schema: {len(credential_cases)} credential name cases pass")

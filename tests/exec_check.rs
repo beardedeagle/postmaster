@@ -135,6 +135,20 @@ fn exec_check_rejects_store_path_private_key_source_without_reading_it() {
             assert!(stderr.contains("Nix store"), "{path:?}: {stderr}");
         }
     }
+
+    let config = serde_json::json!({
+        "mode": "env",
+        "keys": [{"credential": "keys"}, {"file": "/nix/store/example/.env.keys"}],
+        "env_files": [".env"]
+    });
+    std::fs::write(&cfg, config.to_string()).unwrap();
+    let out = run_check(&cfg);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "fallback in the Nix store passed --check"
+    );
+    assert!(stderr.contains("Nix store"), "{stderr}");
 }
 
 #[test]
@@ -262,7 +276,7 @@ fn exec_check_requires_nonempty_keychain_service() {
 fn docs_exec_schema_covers_config_and_socket_fields() {
     let raw = std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap();
     let schema: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    assert_schema_fields::<ExecConfig>(&schema);
+    assert_schema_fields::<ExecConfig>(&schema, &["mode"]);
 
     let socket_ref = schema["properties"]["sockets"]["additionalProperties"]["$ref"]
         .as_str()
@@ -271,7 +285,7 @@ fn docs_exec_schema_covers_config_and_socket_fields() {
     let socket_schema = schema
         .pointer(socket_ref)
         .expect("socket schema must exist");
-    assert_schema_fields::<CredentialSocket>(socket_schema);
+    assert_schema_fields::<CredentialSocket>(socket_schema, &["path", "protocol", "server_uid"]);
 }
 
 #[test]
@@ -304,7 +318,10 @@ fn docs_exec_schema_preserves_mode_constraints() {
     );
 }
 
-fn assert_schema_fields<T: serde::de::DeserializeOwned>(schema: &serde_json::Value) {
+fn assert_schema_fields<T: serde::de::DeserializeOwned>(
+    schema: &serde_json::Value,
+    expected_required: &[&str],
+) {
     use serde::de::{self, Deserializer, Visitor};
     use std::collections::BTreeSet;
 
@@ -357,5 +374,20 @@ fn assert_schema_fields<T: serde::de::DeserializeOwned>(schema: &serde_json::Val
         schema.get("additionalProperties"),
         Some(&serde_json::Value::Bool(false)),
         "additionalProperties for {type_name}"
+    );
+    let mut required: Vec<_> = schema["required"]
+        .as_array()
+        .unwrap_or_else(|| panic!("schema must declare required fields for {type_name}"))
+        .iter()
+        .map(|field| {
+            field
+                .as_str()
+                .expect("required field names must be strings")
+        })
+        .collect();
+    required.sort_unstable();
+    assert_eq!(
+        required, expected_required,
+        "required fields for {type_name}"
     );
 }
