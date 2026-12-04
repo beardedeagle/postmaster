@@ -98,9 +98,12 @@ Postmaster reads private keys from four local sources:
 
 - **systemd credentials** (`LoadCredential=`) — PID 1 places key material
   in `$CREDENTIALS_DIRECTORY` before postmaster starts. Includes
-  TPM2/host-sealed credentials via `LoadCredentialEncrypted=`.
-- **Files** — a `.env.keys`-format file on local disk (not in the Nix
-  store)
+  TPM2/host-sealed credentials via `LoadCredentialEncrypted=`. On Linux, a
+  root-owned credential can grant read-only access to the service UID through
+  a POSIX ACL. Other users and groups must have no effective access.
+- **Files** — a `.env.keys`-format file on local disk outside the Nix
+  store. The service user must own the file, and the file must have owner-only
+  permissions and trusted parent directories.
 - **macOS Keychain** — key material stored as generic-password items,
   read natively by postmaster via the Security.framework API
 - **Environment** — `DOTENV_PRIVATE_KEY*` variables in the process
