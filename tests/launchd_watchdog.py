@@ -9,6 +9,7 @@ import plistlib
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -367,27 +368,35 @@ def _worker(marker, payload, record=None):
         signal.pause()
 
 
-def _prepare(case, mount):
+def _prepare(case, mount, *, credential_sockets=None):
     control = case / "control"
     control.mkdir(mode=0o700)
-    keys = case / "keys"
-    keys.write_text(f"DOTENV_PRIVATE_KEY={1:064x}\n", encoding="utf-8")
-    dotenv = case / ".env"
-    dotenv.write_bytes(SECRET.encode() + b"=" + VALUE + b"\n")
+    projection = {
+        "secrets_dir": str(mount / "secrets"),
+        "verify_ramdisk": str(mount),
+        "watchdog_socket": str(control / "sock"),
+    }
+    if credential_sockets is None:
+        keys = case / "keys"
+        keys.write_text(f"DOTENV_PRIVATE_KEY={1:064x}\n", encoding="utf-8")
+        dotenv = case / ".env"
+        dotenv.write_bytes(SECRET.encode() + b"=" + VALUE + b"\n")
+        projection.update(
+            mode="files",
+            keys=[{"file": str(keys)}],
+            env_files=[str(dotenv)],
+        )
+    else:
+        projection.update(
+            mode="credentials",
+            credential_keys=list(credential_sockets),
+            sockets={
+                name: {"path": str(path), "protocol": "raw", "server_uid": UID}
+                for name, path in credential_sockets.items()
+            },
+        )
     config = case / "exec.json"
-    config.write_text(
-        json.dumps(
-            {
-                "mode": "files",
-                "keys": [{"file": str(keys)}],
-                "env_files": [str(dotenv)],
-                "secrets_dir": str(mount / "secrets"),
-                "verify_ramdisk": str(mount),
-                "watchdog_socket": str(control / "sock"),
-            }
-        ),
-        encoding="utf-8",
-    )
+    config.write_text(json.dumps(projection), encoding="utf-8")
     plan = case / "plan.json"
     plan.write_text(
         json.dumps(
@@ -467,6 +476,79 @@ def _replacement(case, mount, original, payload, restart):
                     raise RuntimeError(
                         f"watchdog changed the replacement marker {name}"
                     )
+
+
+def _credentials(case, binary, mount):
+    paths = {"FIRST": case / "first.sock", "SECOND": case / "second.sock"}
+    plan, config = _prepare(case, mount, credential_sockets=paths)
+    directory = mount / "secrets"
+    first, second = directory / "FIRST", directory / "SECOND"
+    command = (
+        binary,
+        "exec",
+        "--config",
+        config,
+        "--",
+        "/bin/sh",
+        "-ec",
+        (
+            'test "$CREDENTIALS_DIRECTORY" = "$1"\n'
+            'test "$FIRST_FILE" = "$1/FIRST"\n'
+            'test "$SECOND_FILE" = "$1/SECOND"\n'
+            'test "$(/bin/cat "$FIRST_FILE")" = "$2"\n'
+            'test "$(/bin/cat "$SECOND_FILE")" = "$3"'
+        ),
+        "sh",
+        directory,
+        VALUE.decode(),
+        "second-value",
+    )
+    with (
+        socket.socket(socket.AF_UNIX) as first_socket,
+        socket.socket(socket.AF_UNIX) as second_socket,
+        _job(case, "watchdog", (binary, "watchdog", "--config", plan)) as (job, log),
+    ):
+        _watchdog_ready(job, log)
+        for path, listener in zip(
+            paths.values(), (first_socket, second_socket), strict=True
+        ):
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(10)
+        for attempt, value in enumerate((b"", b"second-value")):
+            with subprocess.Popen(command, stderr=subprocess.PIPE) as launcher:
+                try:
+                    with first_socket.accept()[0] as connection:
+                        connection.sendall(VALUE)
+                    with second_socket.accept()[0] as connection:
+                        if _snapshot(first)[-1] != VALUE or second.exists():
+                            raise RuntimeError(
+                                "credential fetch did not reach partial publication"
+                            )
+                        if value:
+                            connection.sendall(value)
+                    _, stderr = launcher.communicate(timeout=10)
+                finally:
+                    if launcher.poll() is None:
+                        launcher.kill()
+            if not value:
+                if (
+                    launcher.returncode != 1
+                    or os.fsencode(paths["SECOND"]) not in stderr
+                    or b"server sent zero bytes" not in stderr
+                ):
+                    raise RuntimeError(
+                        f"launcher did not reject the empty credential: {stderr!r}"
+                    )
+            elif launcher.returncode:
+                raise RuntimeError(
+                    f"successor did not receive both credentials: {stderr!r}"
+                )
+            _wait_cleanup(log, first, after=attempt)
+            if second.exists():
+                raise RuntimeError(
+                    "watchdog left the second credential after retirement"
+                )
 
 
 def _scenario(case, binary, mount, disk):
@@ -604,12 +686,19 @@ def _main(binary):
     mount.mkdir()
     try:
         shutil.copyfile(__file__, root / "probe.py")
-        for name in ("live", "offline", "swap", "late"):
+        for name in ("live", "offline", "swap", "late", "credentials"):
             case = root / name
             case.mkdir()
             with _ram_disk(f"Pm{name}{root.name[-8:]}") as disk:
                 _mount_disk(disk, mount)
-                _scenario(case, binary, mount, disk)
+                if name == "credentials":
+                    _credentials(case, binary, mount)
+                    print(
+                        "credentials: partial failure and successor verified",
+                        flush=True,
+                    )
+                else:
+                    _scenario(case, binary, mount, disk)
     finally:
         if mount.stat().st_dev != root.stat().st_dev:
             raise RuntimeError(f"fixture volume is still mounted at {mount}")
