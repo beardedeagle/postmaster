@@ -77,13 +77,30 @@ pub fn env_pairs(resolved: &Resolved) -> Result<Vec<(OsString, OsString)>, Strin
 /// pins the inode, so subsequent `*at` operations are relative to it
 /// rather than to a re-resolved path.
 pub(crate) fn open_secrets_dir(dir: &Path) -> rustix::io::Result<OwnedFd> {
+    open_directory(dir, rustix::fs::OFlags::RDONLY)
+}
+
+/// Pin a directory for named lookups and metadata checks without requiring list access.
+///
+/// # Errors
+/// Returns an OS error if the path cannot be opened as a directory without
+/// following a final-component symlink.
+pub(crate) fn open_search_dir(dir: &Path) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::OFlags;
+
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let access = OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
+    open_directory(dir, access)
+}
+
+fn open_directory(dir: &Path, access: rustix::fs::OFlags) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
     rustix::fs::open(
         dir,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
     )
 }
 
@@ -118,7 +135,7 @@ pub(crate) fn validate_directory_path(dir: &Path) -> Result<PathBuf, String> {
         }
         #[cfg(target_os = "macos")]
         {
-            let fd = open_secrets_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let fd = open_search_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
             validate_directory_acl(&fd).map_err(|e| format!("{}: {e}", path.display()))?;
         }
         Ok(())

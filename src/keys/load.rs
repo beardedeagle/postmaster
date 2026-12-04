@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use super::KeyRing;
 use crate::adapter::KeyNaming;
-use crate::secret_files::{open_secrets_dir, validate_directory_path, validate_projection};
+use crate::secret_files::{open_search_dir, validate_directory_path, validate_projection};
 
 /// Key file custody policy selected by configuration.
 pub(super) enum KeyFileSource {
@@ -15,7 +15,7 @@ pub(super) enum KeyFileSource {
     Credential,
 }
 
-/// Validate the key file's directory ancestry and open its parent.
+/// Validate the key file's directory ancestry and pin its parent for named lookups.
 ///
 /// # Errors
 ///
@@ -28,7 +28,7 @@ pub(super) fn open_key_file_parent(path: &Path) -> Result<OwnedFd, String> {
         .unwrap_or(Path::new("."));
     let parent = validate_directory_path(parent)?;
     let dir_fd =
-        open_secrets_dir(&parent).map_err(|e| format!("{}: parent: {e}", path.display()))?;
+        open_search_dir(&parent).map_err(|e| format!("{}: parent: {e}", path.display()))?;
     validate_projection(&dir_fd, &parent)?;
     Ok(dir_fd)
 }

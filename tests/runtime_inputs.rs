@@ -180,8 +180,16 @@ fn file_key_sources_require_trusted_ancestry() {
     )
     .unwrap();
     let postmaster = env!("CARGO_BIN_EXE_postmaster");
-    for (mode, allowed) in [(0o700, true), (0o777, false), (0o1777, true)] {
-        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+    for (mode, error) in [
+        (0o700, None),
+        (0o100, None),
+        (0o600, Some("Permission denied")),
+        (0o777, Some("permits untrusted replacement")),
+        (0o1777, None),
+    ] {
+        if mode == 0o600 && rustix::process::geteuid().is_root() {
+            continue;
+        }
         for (command, options) in [
             ("setup", &["--unattended", "--keys-dir", "managed"][..]),
             ("setup", &["--recheck"][..]),
@@ -193,15 +201,17 @@ fn file_key_sources_require_trusted_ancestry() {
                 .arg(&config)
                 .args(options)
                 .current_dir(dir.as_path());
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
             let out = bounded_output(child);
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert_eq!(
                 out.status.success(),
-                allowed,
+                error.is_none(),
                 "{command} {mode:o}: {stderr}"
             );
-            if !allowed {
-                assert!(stderr.contains("permits untrusted replacement"), "{stderr}");
+            if let Some(error) = error {
+                assert!(stderr.contains(error), "{command} {mode:o}: {stderr}");
             }
         }
     }
