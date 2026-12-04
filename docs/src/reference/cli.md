@@ -9,6 +9,7 @@ $ postmaster --config <file.json> [--bind] [--allow-nonroot]
 $ postmaster exec --config <exec.json> [--check] [--verify-keys] -- <command> [args…]
 $ postmaster setup --config <exec.json> [--recheck] [--unattended] [--force] [--keys-dir <path>]
 $ postmaster cleanup --config <exec.json>
+$ postmaster watchdog --config <watchdog.json>
 $ postmaster fetch [--protocol raw|framed] [--server-uid <uid>] <socket-path>
 $ postmaster help [subcommand]
 $ postmaster --version
@@ -186,9 +187,59 @@ Cleanup validates directory ancestry and requires the sentinel and removable
 files to be regular, owned by the effective user, and single-linked. Unsafe
 entries are retained and reported.
 
-Integrations can wire this to `ExecStopPost` in systemd. On macOS, the
-ramdisk destruction handles cleanup automatically when the launchd job
-stops.
+Integrations can wire this to `ExecStopPost` in systemd. On macOS, ramdisk
+teardown also removes files when the integration tears down the volume.
+When `watchdog_socket` is set, cleanup asks the watchdog to reconcile the
+recorded owner. It fails if the owner is live or cleanup cannot be proved.
+
+## watchdog
+
+Run independent cleanup for one explicitly enrolled service. Run the watchdog
+and application as separate jobs under the same service UID. Use
+`Restart=on-failure` on systemd or `KeepAlive` on launchd.
+
+```console
+$ postmaster watchdog --config <watchdog.json>
+```
+
+The plan binds one service to the exact bytes of its exec config. Use
+absolute paths and a dedicated `control_dir` owned by the service UID with
+mode `0700`. Keep that directory available to the watchdog across restarts.
+Place the exec config's `watchdog_socket` directly inside it. The plan does
+not contain keys or secret values.
+
+```json
+{
+  "version": 1,
+  "service_uid": 1000,
+  "control_dir": "/run/postmaster/app-control",
+  "exec_config": "/etc/postmaster/app.json",
+  "systemd_unit": "app.service"
+}
+```
+
+On Linux, use a tmpfs payload and a kernel that exposes unique mount IDs
+and Unix socket peer pidfds. `systemd_unit` names the application job. Set
+`"user_manager": true` for a user manager. On the watchdog unit set
+`Type=notify`, `NotifyAccess=main`, `FileDescriptorStoreMax=3`, and
+`FileDescriptorStorePreserve=yes`. The watchdog verifies the application
+unit and records its invocation ID. Systemd retains the directory and
+process descriptors across watchdog restarts.
+
+On macOS, omit `systemd_unit` and `user_manager`. Set `verify_ramdisk`
+to the absolute RAM-backed HFS mount and use a service-owned directory
+on that mount with ownership enforced. The watchdog reopens the verified
+directory on restart. A different volume at the same path is refused.
+
+Before enrolling, stop the application and its existing monitors, finish
+any legacy cleanup, and provide a fresh dedicated secrets directory.
+Start the watchdog first. The application registers before resolving
+secrets or writing files. Keep the control directory for the lifetime of
+the enrollment. To change the bound configuration, stop the application
+and its monitors, finish watchdog cleanup, then stop the watchdog and
+enroll fresh control and secrets directories. For rollback, follow the
+same stop and cleanup sequence and use a fresh secrets directory with
+the legacy configuration.
 
 ## fetch
 

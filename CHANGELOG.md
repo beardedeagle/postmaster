@@ -59,6 +59,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Supports `files` mode with one file per secret, `KEY_FILE` pointers,
   and optional environment passthrough. Deployment integrations provide
   RAM-backed storage and configure swap, dump, and cleanup policies.
+- Provides opt-in independent watchdog cleanup for files mode and local
+  credential fetching on Linux and macOS. The launcher registers before
+  publishing secrets. An enrolled owner and its monitor cannot remove a
+  later launch's files through an old cleanup request.
 - Rejects files-mode environment collisions between file pointers and
   passthrough values, attempting to remove materialized secrets before
   returning an error.

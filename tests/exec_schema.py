@@ -1,4 +1,4 @@
-"""Check the exec schema's key-file path, identifier, and credential name rules."""
+"""Check the exec schema's key-file, identifier, and socket-path rules."""
 
 import json
 import re
@@ -85,3 +85,26 @@ for credential, expected in credential_cases:
         raise AssertionError(f"Unexpected schema result for credential name {credential!r}")
 
 print(f"Exec schema: {len(credential_cases)} credential name cases pass")
+
+watchdog_schema = schema["properties"]["watchdog_socket"]
+if watchdog_schema["not"].get("type") != "string" or "null" not in watchdog_schema["type"]:
+    raise AssertionError("Exec schema must allow null to leave watchdog_socket unset")
+absolute_socket = re.compile(watchdog_schema["pattern"])
+invalid_socket = re.compile(watchdog_schema["not"]["pattern"])
+socket_cases = [
+    ("/watchdog.sock", True),
+    ("/run/.watchdog.sock", True),
+    ("/run/watchdog.sock\n", True),
+    ("watchdog.sock", False),
+    ("/", False),
+    ("/run/", False),
+    ("/run/.", False),
+    ("/run/..", False),
+    ("/run/watchdog\0.sock", False),
+]
+for path, expected in socket_cases:
+    allowed = bool(absolute_socket.search(path)) and not invalid_socket.search(path)
+    if allowed != expected:
+        raise AssertionError(f"Unexpected schema result for watchdog socket path {path!r}")
+
+print(f"Exec schema: {len(socket_cases)} watchdog socket path cases pass")

@@ -15,6 +15,7 @@ pub mod secret_files;
 pub mod server;
 #[cfg(test)]
 pub(crate) mod test_util;
+mod watchdog;
 
 /// Public alias for the bundle adapter.
 pub use adapter::bundle;
@@ -28,10 +29,8 @@ pub use server::{fetch, harden_process, run};
 
 /// Dispatch a parsed invocation from the binary or tests.
 pub fn main() -> std::process::ExitCode {
-    // Harden only the arms that can touch secret material: --help/--version and --check
-    // must not print hardening noise (e.g. an mlockall failure) for invocations that
-    // never decrypt. Serve/Exec/Fetch/Setup/Cleanup stay hardened BEFORE any decryption
-    // and before execvp.
+    // Keep help, version, and shape checks quiet. Runtime commands harden
+    // the process before handling secrets or opening managed directories.
     let result = match parse_args() {
         Ok(Invocation::Serve(args)) => {
             harden_process();
@@ -73,6 +72,10 @@ pub fn main() -> std::process::ExitCode {
             harden_process();
             cleanup(&config)
         }
+        Ok(Invocation::Watchdog { config }) => {
+            harden_process();
+            watchdog::run(&config)
+        }
         #[allow(clippy::print_stdout, clippy::print_stderr)]
         Ok(Invocation::Help(sub)) => {
             let text = match sub.as_deref() {
@@ -80,6 +83,7 @@ pub fn main() -> std::process::ExitCode {
                 Some("fetch") => config::HELP_FETCH,
                 Some("setup") => config::HELP_SETUP,
                 Some("cleanup") => config::HELP_CLEANUP,
+                Some("watchdog") => config::HELP_WATCHDOG,
                 None | Some("help") => config::HELP_TOP,
                 Some(unknown) => {
                     eprintln!("error: unknown subcommand `{unknown}` for help");

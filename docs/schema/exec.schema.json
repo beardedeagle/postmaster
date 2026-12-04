@@ -82,6 +82,13 @@
     "verify_ramdisk": {
       "type": ["string", "null"],
       "default": null
+    },
+    "watchdog_socket": {
+      "description": "Absolute socket path for managed files or local credential projection.",
+      "type": ["string", "null"],
+      "default": null,
+      "pattern": "^/",
+      "not": { "type": "string", "pattern": "\\u0000|/(?:\\.{1,2})?(?![\\s\\S])" }
     }
   },
   "allOf": [
@@ -98,6 +105,7 @@
           "credential_keys": { "maxItems": 0 },
           "sockets": { "maxProperties": 0 },
           "verify_ramdisk": { "const": null },
+          "watchdog_socket": { "const": null },
           "passthrough": { "maxItems": 0 }
         },
         "anyOf": [
@@ -159,7 +167,8 @@
         "then": {
           "properties": {
             "secrets_dir": { "const": null },
-            "verify_ramdisk": { "const": null }
+            "verify_ramdisk": { "const": null },
+            "watchdog_socket": { "const": null }
           }
         }
       }

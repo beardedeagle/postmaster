@@ -57,6 +57,9 @@ pub struct ExecConfig {
     /// on that device before writing plaintext.
     #[serde(default)]
     pub verify_ramdisk: Option<PathBuf>,
+    /// Absolute watchdog socket for managed files or local credential projection.
+    #[serde(default)]
+    pub watchdog_socket: Option<PathBuf>,
 }
 
 /// Explicit listener address, wire protocol, and authenticated server identity.
@@ -106,11 +109,18 @@ impl ExecConfig {
     /// secret material, decrypting values, probing sockets, or inspecting the
     /// host filesystem. This is the parser-authoritative `--check` contract
     /// automation bindings can run in CI before deployment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a field is invalid or incompatible with its mode.
     pub fn validate_shape(&self) -> Result<(), String> {
         validate_key_sources(&self.keys)?;
         validate_ident_list("passthrough", &self.passthrough)?;
         validate_mode_irrelevant_fields(self)?;
         validate_mode_required_fields(self)?;
+        if let Some(path) = &self.watchdog_socket {
+            validate_watchdog_socket(path)?;
+        }
         Ok(())
     }
 
@@ -193,6 +203,9 @@ fn validate_mode_irrelevant_fields(cfg: &ExecConfig) -> Result<(), String> {
             if cfg.verify_ramdisk.is_some() {
                 return Err("env mode does not use verify_ramdisk".into());
             }
+            if cfg.watchdog_socket.is_some() {
+                return Err("env mode does not use watchdog_socket".into());
+            }
             if !cfg.passthrough.is_empty() {
                 return Err("env mode does not use passthrough".into());
             }
@@ -239,9 +252,29 @@ fn validate_mode_irrelevant_fields(cfg: &ExecConfig) -> Result<(), String> {
                 if cfg.verify_ramdisk.is_some() {
                     return Err("systemd credentials mode does not use verify_ramdisk".into());
                 }
+                if cfg.watchdog_socket.is_some() {
+                    return Err("systemd credentials mode does not use watchdog_socket".into());
+                }
             }
         }
     }
+    Ok(())
+}
+
+fn validate_watchdog_socket(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("watchdog_socket must be an absolute path".into());
+    }
+    let name = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .rsplit(|&b| b == b'/')
+        .next();
+    if matches!(name, Some(b"" | b"." | b"..")) {
+        return Err("watchdog_socket path must name a socket file".into());
+    }
+    std::os::unix::net::SocketAddr::from_pathname(path)
+        .map_err(|error| format!("invalid watchdog_socket: {error}"))?;
     Ok(())
 }
 

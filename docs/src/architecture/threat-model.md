@@ -577,6 +577,28 @@ validates directory ancestry before deleting. Unsafe entries are retained and
 reported. A failed materialization removes safe prior plaintext as well as files
 written by that launch; unlink failures are logged.
 
+### Independent watchdog cleanup
+
+For enrolled file-writing launches, the watchdog and launch monitor share
+one ownership record. The watchdog registers the opened payload directory
+before secret resolution. It verifies the owner and the current generation
+under the lifecycle lock before authorizing publication or cleanup. A late
+exit event or deferred cleanup from an older generation cannot delete a
+replacement's files.
+
+On Linux, systemd retains the verified tmpfs and process descriptors across
+watchdog restarts. On macOS, the watchdog checks the saved mount, directory,
+and enrollment identities before reopening its watch. Both preserve live
+owners. Unavailable storage, invalid state, or indeterminate process identity
+can block cleanup and another launch. Clearing systemd's descriptor store
+can require operator recovery even if the tmpfs pathname is visible.
+
+The watchdog handles control metadata and holds a directory descriptor. It
+does not resolve private keys or read payload values. A process with the same
+trusted UID may already manipulate its own files. Keep the control directory
+and enrolled storage dedicated to one service, and use the native manager's
+sandbox and memory-backed storage policies.
+
 ### Ramdisk mount verification (macOS) — Mitigated
 
 `verify_ramdisk` verifies the mount is RAM-backed by parsing

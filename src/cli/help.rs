@@ -8,6 +8,7 @@ postmaster fetch [--protocol raw|framed] [--server-uid <uid>] <socket-path>\n  \
 postmaster exec --config <exec.json> [--check] [--verify-keys] -- <command> [args…]\n  \
 postmaster setup --config <exec.json> [--recheck] [--unattended] [--force] [--keys-dir <path>]\n  \
 postmaster cleanup --config <exec.json>\n  \
+postmaster watchdog --config <watchdog.json>\n  \
 postmaster help [subcommand]\n  \
 postmaster --version\n\n\
 SUBCOMMANDS:\n  \
@@ -15,9 +16,10 @@ exec     Decrypt secrets and exec a child process with them injected\n  \
 fetch    Fetch a single secret from a postmaster daemon socket\n  \
 setup    Provision local key sources and check access (idempotent)\n  \
 cleanup  Remove plaintext secret files from secrets_dir (ExecStopPost)\n  \
+watchdog Coordinate publication and cleanup for an enrolled service\n  \
 help     Show help for a subcommand or this message\n\n\
 OPTIONS:\n  \
---config <path>  Configuration file (required for serve, exec, setup, cleanup)\n  \
+--config <path>  Configuration file (required for serve, exec, setup, cleanup, watchdog)\n  \
 --bind           (serve) Bind listener sockets even if not socket-activated\n  \
 --allow-nonroot  (serve) Allow any UID when peer_user is unset\n  \
 --check          (exec) Validate config shape only, no decryption or exec\n  \
@@ -44,7 +46,8 @@ the launch (fail-closed); cannot be combined with --check\n  \
 -- <command>     Everything after `--` is the child argv (required unless --check)\n\n\
 The config selects mode (env/files/credentials) and its required fields.\n\
 Env and files modes need key sources and artifact paths. Credentials mode\n\
-uses existing credential files or configured local sockets. See\n\
+uses existing credential files or configured local sockets. Set watchdog_socket\n\
+to enroll files or local socket projections with an independent watchdog. See\n\
 docs/src/reference/launcher-contract.md for the full contract.\n";
 
 /// Help text for the `fetch` subcommand.
@@ -91,13 +94,21 @@ Default keys directory: /var/lib/postmaster (Linux),\n\
 pub const HELP_CLEANUP: &str = "postmaster cleanup — remove secret files from secrets_dir\n\n\
 USAGE:\n  \
 postmaster cleanup --config <exec.json>\n\n\
-Reads the exec config, extracts secrets_dir, and removes all regular files\n\
-in that directory. Intended for ExecStopPost in systemd or equivalent\n\
-lifecycle hooks in other service managers.\n\n\
-Does not decrypt. A non-empty directory without a .postmaster-managed\n\
-sentinel is left untouched. The marker identifies the managed directory,\n\
-not individual files. Keep one secrets_dir per service. Empty or missing\n\
-directories need no cleanup. Secret-file removal failures retain the marker\n\
-and return an error so cleanup can be retried.\n\n\
+Removes projected secret files without decrypting. Intended for ExecStopPost\n\
+in systemd or equivalent lifecycle hooks in other service managers.\n\n\
+Enrolled directories are reconciled by their watchdog after the owner exits.\n\n\
+For standalone cleanup, a non-empty directory must contain a\n\
+.postmaster-managed sentinel. Keep one secrets_dir per service. Empty or\n\
+missing directories need no cleanup. Secret-file removal failures retain\n\
+the sentinel and return an error so cleanup can be retried.\n\n\
 OPTIONS:\n  \
 --config <path>  Exec config JSON (required)\n";
+
+/// Help text for the `watchdog` subcommand.
+pub const HELP_WATCHDOG: &str = "postmaster watchdog — coordinate publication and cleanup for an enrolled service\n\n\
+USAGE:\n  \
+postmaster watchdog --config <watchdog.json>\n\n\
+Run as a foreground job independent of the application. The watchdog records\n\
+ownership of the enrolled directory and reconciles files when an owner exits.\n\n\
+OPTIONS:\n  \
+--config <path>  Watchdog plan JSON (required)\n";

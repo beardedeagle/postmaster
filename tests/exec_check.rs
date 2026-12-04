@@ -74,6 +74,77 @@ fn exec_check_accepts_valid_shape_without_secret_state() {
 }
 
 #[test]
+fn exec_check_limits_watchdog_to_local_projection() {
+    let dir = tmpdir("watchdog-config");
+    let config = dir.join("exec.json");
+    let socket = "/run/postmaster/watchdog.sock";
+    for (value, allowed) in [
+        (
+            serde_json::json!({
+                "mode": "files", "keys": [{"file": "keys"}], "env_files": [".env"],
+                "secrets_dir": "/run/secrets", "watchdog_socket": socket
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "mode": "credentials", "credential_keys": ["DB"], "secrets_dir": "/run/secrets",
+                "sockets": {"DB": {"path": "/run/db.sock", "protocol": "raw", "server_uid": 0}},
+                "watchdog_socket": socket
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "mode": "env", "keys": [{"file": "keys"}], "env_files": [".env"],
+                "watchdog_socket": socket
+            }),
+            false,
+        ),
+        (
+            serde_json::json!({
+                "mode": "credentials", "credential_keys": ["DB"], "watchdog_socket": socket
+            }),
+            false,
+        ),
+    ] {
+        std::fs::write(&config, value.to_string()).unwrap();
+        let out = run_check(&config);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), allowed, "{value}: {stderr}");
+        if !allowed {
+            assert!(stderr.contains("does not use watchdog_socket"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn exec_check_rejects_invalid_watchdog_socket_paths() {
+    let dir = tmpdir("watchdog-path");
+    let config = dir.join("exec.json");
+    let long_path = format!("/{}.sock", "a".repeat(128));
+    for path in [
+        "",
+        "watchdog.sock",
+        "/",
+        "/run/.",
+        "/run/..",
+        "/run/wd\0.sock",
+        &long_path,
+    ] {
+        let value = serde_json::json!({
+            "mode": "files", "keys": [{"file": "keys"}], "env_files": [".env"],
+            "secrets_dir": "/run/secrets", "watchdog_socket": path
+        });
+        std::fs::write(&config, value.to_string()).unwrap();
+        let out = run_check(&config);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "accepted {path:?}");
+        assert!(stderr.contains("watchdog_socket"), "{path:?}: {stderr}");
+    }
+}
+
+#[test]
 fn exec_check_rejects_unknown_future_fields() {
     let d = tmpdir("unknown");
     let cfg = d.join("exec.json");
@@ -302,9 +373,10 @@ fn docs_exec_schema_preserves_mode_constraints() {
     modes.sort_unstable();
     assert_eq!(modes, ["credentials", "env", "files"]);
 
-    let files_mode = schema["allOf"]
+    let rules = schema["allOf"]
         .as_array()
-        .expect("schema must define mode-specific constraints")
+        .expect("schema must define mode-specific constraints");
+    let files_mode = rules
         .iter()
         .find(|rule| rule["if"]["properties"]["mode"]["const"] == "files")
         .expect("schema must constrain files mode");
@@ -315,6 +387,29 @@ fn docs_exec_schema_preserves_mode_constraints() {
             .iter()
             .any(|field| field == "secrets_dir"),
         "files mode must require secrets_dir"
+    );
+
+    let only_null = serde_json::json!({"const": null});
+    let env = rules
+        .iter()
+        .find(|rule| rule["if"]["properties"]["mode"]["const"] == "env")
+        .unwrap();
+    assert_eq!(
+        env["then"]["properties"]["watchdog_socket"], only_null,
+        "env mode must forbid a configured watchdog"
+    );
+
+    let credentials = rules
+        .iter()
+        .find(|rule| rule["then"]["if"]["properties"]["sockets"]["maxProperties"] == 0)
+        .unwrap();
+    assert_eq!(
+        credentials["if"]["properties"]["mode"]["const"],
+        "credentials"
+    );
+    assert_eq!(
+        credentials["then"]["then"]["properties"]["watchdog_socket"], only_null,
+        "systemd credentials must forbid a configured watchdog"
     );
 }
 

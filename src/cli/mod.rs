@@ -13,7 +13,7 @@ use serde::Deserialize;
 mod help;
 
 /// CLI help text, also available through the `crate::config` alias.
-pub use help::{HELP_CLEANUP, HELP_EXEC, HELP_FETCH, HELP_SETUP, HELP_TOP};
+pub use help::{HELP_CLEANUP, HELP_EXEC, HELP_FETCH, HELP_SETUP, HELP_TOP, HELP_WATCHDOG};
 
 /// Daemon configuration loaded from JSON. Unknown fields are rejected.
 #[derive(Deserialize, Debug)]
@@ -153,6 +153,11 @@ pub enum Invocation {
     /// non-empty directory lacking the `.postmaster-managed` sentinel.
     Cleanup {
         /// Path to the exec config JSON.
+        config: PathBuf,
+    },
+    /// Coordinate publication and cleanup for an enrolled service.
+    Watchdog {
+        /// Path to the trusted watchdog plan JSON.
         config: PathBuf,
     },
     /// Print help text and exit successfully.
@@ -384,8 +389,13 @@ pub fn parse_args_from(
                 keys_dir,
             })
         }
-        "cleanup" => {
-            it.next();
+        "cleanup" | "watchdog" => {
+            let watchdog = it.next().is_some_and(|arg| arg == "watchdog");
+            let (command, help, config_name) = if watchdog {
+                ("watchdog", HELP_WATCHDOG, "watchdog.json")
+            } else {
+                ("cleanup", HELP_CLEANUP, "exec.json")
+            };
             let mut config = None;
             while let Some(a) = it.next() {
                 match a.to_str().unwrap_or("") {
@@ -396,17 +406,22 @@ pub fn parse_args_from(
                             config.is_some(),
                         )?));
                     }
-                    "--help" | "-h" => return Ok(Invocation::Help(Some("cleanup".into()))),
+                    "--help" | "-h" => return Ok(Invocation::Help(Some(command.into()))),
                     _ => {
                         return Err(format!(
-                            "error: cleanup: unknown option `{}`\n\n{HELP_CLEANUP}",
+                            "error: {command}: unknown option `{}`\n\n{help}",
                             a.to_string_lossy()
                         ));
                     }
                 }
             }
-            Ok(Invocation::Cleanup {
-                config: config.ok_or("error: cleanup: missing required --config <exec.json>")?,
+            let config = config.ok_or_else(|| {
+                format!("error: {command}: missing required --config <{config_name}>")
+            })?;
+            Ok(if watchdog {
+                Invocation::Watchdog { config }
+            } else {
+                Invocation::Cleanup { config }
             })
         }
         // Serve mode (default, no subcommand keyword)
@@ -730,6 +745,27 @@ mod tests {
         ));
         assert!(parse(&["cleanup"]).is_err());
         assert!(parse(&["cleanup", "--config"]).is_err());
+    }
+
+    #[test]
+    fn parse_watchdog_requires_exactly_one_config() {
+        assert!(matches!(
+            parse(&["watchdog", "--config", "/run/postmaster/watchdog.json"]),
+            Ok(Invocation::Watchdog { config })
+                if config.as_os_str() == "/run/postmaster/watchdog.json"
+        ));
+        for args in [
+            &["watchdog"][..],
+            &["watchdog", "--config"],
+            &["watchdog", "--config", "a.json", "--config", "b.json"],
+            &["watchdog", "--config", "a.json", "--bind"],
+        ] {
+            assert!(parse(args).is_err(), "accepted {args:?}");
+        }
+        assert!(matches!(
+            parse(&["watchdog", "--help"]),
+            Ok(Invocation::Help(Some(command))) if command == "watchdog"
+        ));
     }
 
     #[test]

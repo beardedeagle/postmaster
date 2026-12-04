@@ -73,9 +73,9 @@ exposure. See [Private-key environment variables](../architecture/threat-model.m
 
 - **`fork(2)` has no rustix wrapper** (a deliberate rustix omission), so
   it is a direct libc call on both platforms. On Linux this is the
-  **single libc FFI call on the exec path** — an explicit, review-gated
-  exception to the "rustix linux_raw / no libc FFI on Linux" doctrine.
-  Everything else on the Linux leg is rustix.
+  direct libc call used by the legacy exec path. Managed launches also
+  verify watchdog socket peers as described below. The Linux monitor's
+  signal operations still use rustix.
 - **Linux signal masking and synchronous consumption** use rustix's
   experimental runtime API (`kernel_sigprocmask`, `kernel_sigwait`,
   `kernel_sigpending`, `exit_group`) — rustix's experimental, doc-hidden
@@ -109,6 +109,31 @@ are reaped, so NOTE_EXIT registration on an already-exited service fails
 
 rustix 1.1.6 exports the experimental API as `runtime_448b8ad740e2a26f`.
 The launcher and monitor import it as `runtime`.
+
+## Independent watchdog
+
+The managed launcher and watchdog use native peer credentials in
+`src/watchdog/wire.rs`. Linux `SO_PEERCRED` reads into a checked
+`ucred` so a PID of zero in another namespace is rejected before
+constructing a process identity. Darwin uses `getpeereid` and
+`LOCAL_PEERPID` with checked lengths and a positive PID. Received
+descriptors are owned once and closed on exec.
+
+In `src/watchdog/platform.rs`, Linux `SO_PEERPIDFD` returns a new
+descriptor tied to the authenticated process. Darwin uses public libproc
+process information, the kernel boot UUID, and a `kqueue` exit watch.
+Buffers match the native types, and return codes and lengths are checked
+before use. The Darwin filesystem identifier is copied from the
+initialized kernel filesystem metadata. A managed monitor reads a bounded
+binary ownership record and checks it against its inherited descriptors
+without allocating. It never opens another descriptor to the lock inode
+while holding that POSIX lock.
+
+Linux `src/watchdog/systemd.rs` adopts the manager-passed descriptors only
+after checking the activation PID, count, names, and descriptor state.
+Each adopted descriptor has exactly one Rust owner and is closed on
+exec. Generation-specific slot names tie restored payload and process
+descriptors to the matching ownership record.
 
 ## UB vectors and mitigations
 
