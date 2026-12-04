@@ -261,6 +261,10 @@ fn validate_decrypting_mode(cfg: &ExecConfig, mode: &str) -> Result<(), String> 
 }
 
 fn validate_key_sources(specs: &[KeySourceSpec]) -> Result<(), String> {
+    // A later file may be bypassed by an earlier usable source.
+    if let Some(KeySourceSpec::File(path)) = specs.first() {
+        validate_key_file_path(path)?;
+    }
     for spec in specs {
         match spec {
             KeySourceSpec::Credential(name) => validate_credential_source_name(name)?,
@@ -275,6 +279,22 @@ fn validate_key_sources(specs: &[KeySourceSpec]) -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// Check that a configured key-file path can be passed to the filesystem.
+///
+/// # Errors
+///
+/// Returns an error if the path is empty or contains a NUL byte.
+pub(crate) fn validate_key_file_path(path: &Path) -> Result<(), String> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return Err("keys file path must not be empty".into());
+    }
+    if bytes.contains(&0) {
+        return Err("keys file path contains a NUL byte".into());
     }
     Ok(())
 }

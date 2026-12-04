@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::exec_config::{ExecConfig, KeySourceSpec};
+use crate::exec_config::{ExecConfig, KeySourceSpec, validate_key_file_path};
 use crate::server::log;
 
 mod cleanup;
@@ -40,7 +40,7 @@ fn default_keys_dir() -> PathBuf {
 }
 
 /// Create a 0700 keys directory, or check the existing directory's ownership
-/// and remove group or other access.
+/// and remove group or other access, including macOS extended ACLs.
 #[allow(clippy::print_stderr)]
 fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
     if keys_dir.exists() {
@@ -80,6 +80,8 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
                 keys_dir.display()
             ));
         }
+        crate::secret_files::clear_file_acl(&dir_fd)
+            .map_err(|e| format!("{}: {e}", keys_dir.display()))?;
         log(&format!("{}: keys directory verified", keys_dir.display()));
         return Ok(());
     }
@@ -122,6 +124,8 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
     }
     rustix::fs::fchmod(&dir_fd, rustix::fs::Mode::RWXU)
         .map_err(|e| format!("{}: cannot set permissions: {e}", keys_dir.display()))?;
+    crate::secret_files::clear_file_acl(&dir_fd)
+        .map_err(|e| format!("{}: {e}", keys_dir.display()))?;
     log(&format!(
         "{}: keys directory created with 0700",
         keys_dir.display()
@@ -137,18 +141,10 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
 /// custody. The check does not parse the file.
 #[allow(clippy::print_stderr)]
 fn ensure_keys_file(path: &Path, force: bool, unattended: bool) -> Result<(), String> {
-    use crate::secret_files::{
-        open_secrets_dir, replace_file, validate_directory_path, validate_projection,
-    };
+    use crate::secret_files::replace_file;
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = validate_directory_path(parent)?;
-    let dir_fd =
-        open_secrets_dir(&parent).map_err(|e| format!("{}: parent: {e}", path.display()))?;
-    validate_projection(&dir_fd, &parent)?;
+    validate_key_file_path(path)?;
+    let dir_fd = super::load::open_key_file_parent(path)?;
     let name = path.file_name().ok_or("keys path requires a filename")?;
     let original = match openat(
         &dir_fd,
@@ -345,6 +341,8 @@ fn ensure_keychain_items(
 
 /// Check access to the selected key source using runtime selection and file custody rules.
 fn verify_key_sources(cfg: &ExecConfig, wanted: &[String]) -> Result<(), String> {
+    use super::load::{KeyFileSource, open_key_file};
+
     #[cfg(not(target_os = "macos"))]
     let _ = wanted;
     for spec in &cfg.keys {
@@ -353,16 +351,17 @@ fn verify_key_sources(cfg: &ExecConfig, wanted: &[String]) -> Result<(), String>
                 let Some(path) = super::source::credential_path(name)? else {
                     continue;
                 };
-                super::load::open_private_file(&path)?;
+                open_key_file(&path, KeyFileSource::Credential)?;
             }
             KeySourceSpec::File(path) => {
+                validate_key_file_path(path)?;
                 if path.starts_with("/nix/store") {
                     return Err(format!(
                         "{}: refusing plaintext private keys from the world-readable Nix store",
                         path.display()
                     ));
                 }
-                super::load::open_private_file(path)?;
+                open_key_file(path, KeyFileSource::File)?;
             }
             KeySourceSpec::Keychain(service) => {
                 #[cfg(target_os = "macos")]
@@ -541,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn verification_follows_runtime_fallback_and_credential_custody() {
+    fn native_key_files_verification_follows_runtime_fallback_and_credential_custody() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let dir = crate::test_util::temp_dir::TestDir::new("verify-fallback");
@@ -717,6 +716,42 @@ mod tests {
         assert_eq!(mode, 0o700, "a 0755 keys dir must be corrected to 0700");
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn ensure_keys_dir_clears_existing_and_inherited_acl_grants() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = crate::test_util::temp_dir::TestDir::new("key-dir-acl");
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow list,directory_inherit"])
+                .arg(dir.as_path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let list_acl = |path: &Path| {
+            let out = std::process::Command::new("/bin/ls")
+                .arg("-lde")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let existing = dir.join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+        let acl = list_acl(&existing);
+        assert!(acl.contains("allow list"), "{acl}");
+
+        for keys_dir in [existing, dir.join("new")] {
+            ensure_keys_dir(&keys_dir).unwrap();
+            let acl = list_acl(&keys_dir);
+            assert!(!acl.contains("allow list"), "{acl}");
+        }
     }
 
     #[test]

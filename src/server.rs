@@ -476,7 +476,12 @@ pub fn harden_process() {
     }
 }
 
-/// Resolve a user name to a uid without getpwnam FFI.
+/// Resolve a user name to a UID using the platform's verified `id` command.
+///
+/// # Errors
+///
+/// Returns an error if the name is empty or starts with `-`, the command
+/// cannot be verified or run successfully, or its output is not a numeric UID.
 pub fn uid_of(name: &str) -> Result<u32, String> {
     if name.is_empty() || name.starts_with('-') {
         return Err(format!("peer_user {name:?}: expected a user name"));
@@ -495,7 +500,14 @@ pub fn uid_of(name: &str) -> Result<u32, String> {
     };
     #[cfg(not(target_os = "macos"))]
     let id = verified_id_binary()?;
-    let out = std::process::Command::new(&id)
+    let mut command = std::process::Command::new(&id);
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // A multicall target such as NixOS Coreutils dispatches by argv[0].
+        command.arg0("id");
+    }
+    let out = command
         .args(["-u", "--", name])
         .output()
         .map_err(|e| format!("{}: {e}", id.display()))?;
@@ -999,10 +1011,13 @@ fn preflight_credentials(
     Ok(peer_uids)
 }
 
-/// Load keys, bind sockets, and serve credential requests.
+/// Load keys under the configured source's custody rules, bind sockets, and serve credential requests.
+///
 /// The caller applies process hardening. Normally runs until process termination.
-/// Startup failures and worker panics observed while joining return errors;
-/// abort-on-panic builds terminate instead of returning a panic error.
+///
+/// # Errors
+/// Returns startup failures and worker panics observed while joining. Builds
+/// with abort-on-panic terminate on a panic.
 pub fn run(args: &Args) -> Result<(), String> {
     let raw = read_regular_capped(&args.config, rustix::fs::OFlags::empty())?;
     let cfg: Config =
@@ -1015,7 +1030,12 @@ pub fn run(args: &Args) -> Result<(), String> {
     // The daemon's fetch contract is dotenvx-style env entries only; the
     // bundle adapter is an exec-mode surface, so the ring requires Env
     // naming alone here.
-    let ring = Arc::new(KeyRing::load(&keys_path(&cfg.keys)?, &[KeyNaming::Env])?);
+    let path = keys_path(&cfg.keys)?;
+    let namings = &[KeyNaming::Env];
+    let ring = Arc::new(match cfg.keys {
+        KeysSource::Credential(_) => crate::key_source::load_credential(&path, namings)?,
+        KeysSource::File(_) => KeyRing::load(&path, namings)?,
+    });
 
     let peer_uids = preflight_credentials(&cfg, &ring)?;
     log(&format!(

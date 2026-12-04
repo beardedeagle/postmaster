@@ -32,6 +32,9 @@ build:
 test:
     cargo +{{stable_toolchain}} test --locked
 
+test-schema:
+    python3 tests/exec_schema.py
+
 # Exercise runner setup logic without installing tools or changing this machine.
 test-actions:
     python3 .github/actions/setup-rust/test.py
@@ -47,6 +50,13 @@ flake-check:
 # Eval-only flake check across all supported systems (no builds)
 flake-check-eval-all:
     nix flake check --all-systems --no-build
+
+# Run the Linux package outside the build sandbox with real systemd credentials.
+test-nix-systemd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    package=$(nix build --no-link --print-out-paths .#postmaster)
+    sudo -n python3 tests/systemd_credentials.py "$package/bin/postmaster"
 
 # =============================================================================
 # Docs
@@ -85,7 +95,7 @@ audit:
 # Aggregate
 # =============================================================================
 
-ci-rust: fmt-check clippy clippy-release clippy-linux build test test-actions
+ci-rust: fmt-check clippy clippy-release clippy-linux build test test-schema test-actions
 ci: ci-rust flake-check
 
 # Release tooling is shared by local checks and the release workflow.

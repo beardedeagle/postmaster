@@ -1,4 +1,4 @@
-{ lib, rust-bin, makeRustPlatform }:
+{ lib, rust-bin, makeRustPlatform, stdenv }:
 
 let
   cargoToml = lib.importTOML ./Cargo.toml;
@@ -26,6 +26,11 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.outputHashes."ecies-0.3.0" = "sha256-Fk6O0qfXNLoYOnGm4mjS/tsGJDH34c33YoYaPbkkJ4Q=";
+
+  # The Linux build sandbox blocks ACL syscalls and hides host root ownership.
+  # The native Cargo suite exercises key-file custody on a real filesystem.
+  checkFlags = lib.optionals stdenv.hostPlatform.isLinux [ "--skip" "native_key_files" ];
 
   meta = {
     description = cargoToml.package.description;

@@ -223,9 +223,13 @@ Each entry in `keys` is one externally-tagged JSON shape:
 | JSON | Meaning |
 |---|---|
 | `{"credential": "<name>"}` | `$CREDENTIALS_DIRECTORY/<name>` (the launcher's *own* `LoadCredential`, i.e. `.env.keys` handed to it the same way postmaster's daemon receives its own). `<name>` must be a single relative path component, not `.`, `..`, an absolute path, or a slash-containing path. |
-| `{"file": "<path>"}` | An out-of-store `.env.keys`-format file read directly. Rejected outright if the path starts with `/nix/store` — private keys must never live in the world-readable store. |
+| `{"file": "<path>"}` | An out-of-store `.env.keys`-format file read directly. Paths that start with the `/nix/store` components are rejected because the store is world-readable. |
 | `{"keychain": "<service>"}` | macOS keychain (the default keychain search list). Requires a nonempty service name. Reads one generic-password item per required account derived from `env_files` and `bundle_files`. Other platforms return "only available on macOS". |
 | `"environment"` | The unit-variant source — note it is a bare JSON string, not an object, because it carries no data. Reads `DOTENV_PRIVATE_KEY*` (and `POSTMASTER_KEY` when `bundle_files` are configured) straight from postmaster's own process environment. |
+
+A key-file path must be nonempty and contain no NUL bytes. The JSON Schema
+and `exec --check` validate the path when the file is the first key source.
+Setup and execution validate other key-file paths when they reach them.
 
 **Bundle key variable.** With `bundle_files` configured, the ring admits
 `POSTMASTER_KEY` material in the same sources: comma-separated rotation
@@ -249,13 +253,14 @@ references remain literal.
 
 - `credential` is **skippable**: if `$CREDENTIALS_DIRECTORY` is unset, or
   the named file doesn't exist under it, the launcher falls through to the
-  next entry in `keys`. If the file *does* exist, whatever
-  `KeyRing::load` returns (success or parse error) is final — a bad
-  keys file under an existing credential does not fall through.
+  next entry in `keys`. Loading a present credential is terminal, including
+  when its permissions or key contents are invalid.
   A set `$CREDENTIALS_DIRECTORY` must be absolute and nonempty. Existing
-  credential key files receive the same opened-inode ownership, permission,
-  type, and macOS ACL checks as file sources. Setup's access check follows the
-  same selection and custody rules without parsing key material.
+  credential key files use the same directory ancestry and regular-file checks
+  as file sources. On Linux, a root-owned credential may grant read-only access
+  to the service UID through a POSIX ACL. The ACL must grant no effective access
+  to other users or groups. Setup's access check follows the same custody rules
+  without parsing key material.
 - `file`, `keychain`, and `environment` are **terminal**: the first time
   one of these is reached, its result — success or failure — is the
   result of key-ring selection. There is no fallback past a terminal
@@ -464,13 +469,16 @@ process using the same account.
   source under `/nix/store` is refused outright, even before attempting
   to read it — the store is world-readable, so a private key living
   there is not private.
-- **Keys file permissions and ownership.** `KeyRing::load` opens the
-  keys file with `O_NOFOLLOW` and `fstat`s the fd to verify: no
-  group/world access (`mode & 0o077 == 0`), and owned by the current
-  euid. A world-readable or symlinked keys file fails closed. On macOS,
-  runtime loading and setup rechecks also reject ACL grants that let
-  principals other than root or the effective user read or modify the file.
-  These checks do not change the source file's ACL.
+- **Keys file custody.** Setup, recheck, and runtime loading require
+  directory ancestry owned by root or the effective user. Group- or
+  world-writable ancestors must be sticky. Trusted intermediate aliases
+  are allowed, and their targets are checked. The keys file is opened
+  relative to its pinned parent with `O_NOFOLLOW`, then checked for
+  regular-file type. A `file` source requires effective-user ownership and
+  owner-only permissions.
+  On macOS, setup clears extended ACLs from the keys directory. Runtime
+  loading and recheck reject untrusted access grants on the keys file
+  without changing its ACL.
 - **External binary verification.** Keychain access uses the
   Security.framework API in-process — no external binary is invoked for
   it. The external binaries postmaster does invoke (`/usr/bin/id`,

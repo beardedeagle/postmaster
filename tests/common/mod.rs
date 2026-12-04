@@ -9,6 +9,7 @@ pub mod aad_fixture;
 #[path = "../../src/test_util/temp_dir.rs"]
 pub mod temp_dir;
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,19 @@ pub fn enc(value: &str) -> String {
 
 pub fn tmpdir(tag: &str) -> temp_dir::TestDir {
     temp_dir::TestDir::new(tag)
+}
+
+/// Prefer system tools while retaining tools from the runner's Nix profile or shell.
+pub fn system_tool_path() -> OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let system = ["/usr/bin", "/bin", "/run/current-system/sw/bin"];
+    std::env::join_paths(
+        system
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(std::env::split_paths(&inherited).filter(|path| path.is_absolute())),
+    )
+    .unwrap()
 }
 
 pub fn write_env_file(dir: &Path, name: &str, lines: &[String]) -> PathBuf {

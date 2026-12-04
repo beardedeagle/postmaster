@@ -121,21 +121,111 @@ fn exec_check_rejects_structurally_incomplete_credentials_fetch_config() {
 fn exec_check_rejects_store_path_private_key_source_without_reading_it() {
     let d = tmpdir("store-key");
     let cfg = d.join("exec.json");
-    std::fs::write(
-        &cfg,
-        r#"{
-          "mode": "env",
-          "keys": [{"file": "/nix/store/example/.env.keys"}],
-          "env_files": ["/nix/store/example/.env.production"]
-        }"#,
-    )
-    .unwrap();
+    let cases: Vec<(String, bool)> =
+        serde_json::from_str(include_str!("fixtures/key-file-paths.json")).unwrap();
+    for (path, in_store) in cases {
+        let config = serde_json::json!({
+            "mode": "env", "keys": [{"file": path}], "env_files": [".env"]
+        });
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        let out = run_check(&cfg);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !in_store, "{path:?}: {stderr}");
+        if in_store {
+            assert!(stderr.contains("Nix store"), "{path:?}: {stderr}");
+        }
+    }
 
+    let config = serde_json::json!({
+        "mode": "env",
+        "keys": [{"credential": "keys"}, {"file": "/nix/store/example/.env.keys"}],
+        "env_files": [".env"]
+    });
+    std::fs::write(&cfg, config.to_string()).unwrap();
     let out = run_check(&cfg);
-
-    assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Nix store"), "stderr: {stderr}");
+    assert!(
+        !out.status.success(),
+        "fallback in the Nix store passed --check"
+    );
+    assert!(stderr.contains("Nix store"), "{stderr}");
+}
+
+#[test]
+fn exec_check_validates_primary_key_file_path() {
+    let dir = tmpdir("primary-key-file");
+    let cfg = dir.join("exec.json");
+    for (path, error) in [
+        ("", "must not be empty"),
+        ("keys\0file", "contains a NUL byte"),
+    ] {
+        let config = serde_json::json!({
+            "mode": "env", "keys": [{"file": path}], "env_files": [".env"]
+        });
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        let out = run_check(&cfg);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{path:?} passed --check");
+        assert!(stderr.contains(error), "{path:?}: {stderr}");
+    }
+}
+
+#[test]
+fn exec_and_recheck_validate_fallback_key_file_when_reached() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tmpdir("fallback-key-file");
+    let cfg = dir.join("exec.json");
+    let credential = dir.join("keys");
+    std::fs::write(dir.join(".env"), "LABEL=plain\n").unwrap();
+
+    for (path, error) in [
+        ("", "must not be empty"),
+        ("keys\0file", "contains a NUL byte"),
+    ] {
+        let config = serde_json::json!({
+            "mode": "env", "keys": [{"credential": "keys"}, {"file": path}],
+            "env_files": [".env"]
+        });
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        assert!(run_check(&cfg).status.success(), "{path:?} failed --check");
+
+        for credential_present in [false, true] {
+            if credential_present {
+                std::fs::write(
+                    &credential,
+                    format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32)),
+                )
+                .unwrap();
+                std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            let postmaster = env!("CARGO_BIN_EXE_postmaster");
+            for (command, args) in [
+                ("setup", &["--recheck"][..]),
+                ("exec", &["--verify-keys", "--", postmaster, "help"][..]),
+            ] {
+                let out = Command::new(postmaster)
+                    .args([command, "--config"])
+                    .arg(&cfg)
+                    .args(args)
+                    .current_dir(dir.as_path())
+                    .env("CREDENTIALS_DIRECTORY", dir.as_path())
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(
+                    out.status.success(),
+                    credential_present,
+                    "{command}: {stderr}"
+                );
+                if !credential_present {
+                    assert!(stderr.contains(error), "{command} {path:?}: {stderr}");
+                }
+            }
+        }
+        std::fs::remove_file(&credential).unwrap();
+    }
 }
 
 #[test]
@@ -186,7 +276,7 @@ fn exec_check_requires_nonempty_keychain_service() {
 fn docs_exec_schema_covers_config_and_socket_fields() {
     let raw = std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap();
     let schema: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    assert_schema_fields::<ExecConfig>(&schema);
+    assert_schema_fields::<ExecConfig>(&schema, &["mode"]);
 
     let socket_ref = schema["properties"]["sockets"]["additionalProperties"]["$ref"]
         .as_str()
@@ -195,10 +285,43 @@ fn docs_exec_schema_covers_config_and_socket_fields() {
     let socket_schema = schema
         .pointer(socket_ref)
         .expect("socket schema must exist");
-    assert_schema_fields::<CredentialSocket>(socket_schema);
+    assert_schema_fields::<CredentialSocket>(socket_schema, &["path", "protocol", "server_uid"]);
 }
 
-fn assert_schema_fields<T: serde::de::DeserializeOwned>(schema: &serde_json::Value) {
+#[test]
+fn docs_exec_schema_preserves_mode_constraints() {
+    let raw = std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+
+    let mut modes: Vec<_> = schema["properties"]["mode"]["enum"]
+        .as_array()
+        .expect("mode must enumerate the supported values")
+        .iter()
+        .map(|mode| mode.as_str().expect("mode values must be strings"))
+        .collect();
+    modes.sort_unstable();
+    assert_eq!(modes, ["credentials", "env", "files"]);
+
+    let files_mode = schema["allOf"]
+        .as_array()
+        .expect("schema must define mode-specific constraints")
+        .iter()
+        .find(|rule| rule["if"]["properties"]["mode"]["const"] == "files")
+        .expect("schema must constrain files mode");
+    assert!(
+        files_mode["then"]["required"]
+            .as_array()
+            .expect("files mode must declare required fields")
+            .iter()
+            .any(|field| field == "secrets_dir"),
+        "files mode must require secrets_dir"
+    );
+}
+
+fn assert_schema_fields<T: serde::de::DeserializeOwned>(
+    schema: &serde_json::Value,
+    expected_required: &[&str],
+) {
     use serde::de::{self, Deserializer, Visitor};
     use std::collections::BTreeSet;
 
@@ -251,5 +374,20 @@ fn assert_schema_fields<T: serde::de::DeserializeOwned>(schema: &serde_json::Val
         schema.get("additionalProperties"),
         Some(&serde_json::Value::Bool(false)),
         "additionalProperties for {type_name}"
+    );
+    let mut required: Vec<_> = schema["required"]
+        .as_array()
+        .unwrap_or_else(|| panic!("schema must declare required fields for {type_name}"))
+        .iter()
+        .map(|field| {
+            field
+                .as_str()
+                .expect("required field names must be strings")
+        })
+        .collect();
+    required.sort_unstable();
+    assert_eq!(
+        required, expected_required,
+        "required fields for {type_name}"
     );
 }

@@ -43,6 +43,15 @@ fn tdir(tag: &str) -> crate::test_util::temp_dir::TestDir {
     crate::test_util::temp_dir::TestDir::new(tag)
 }
 
+fn spawn_sleeping_service() -> std::process::Child {
+    // Nix build environments provide sleep on PATH instead of in a system directory.
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap_or("sleep");
+    Command::new(sleep).arg("30").spawn().unwrap()
+}
+
 /// Fork a monitor watching `service_pid`, mirroring the production
 /// launcher: the calling thread blocks the stop signals first (the
 /// child is born with them blocked — no ready-race between fork and
@@ -172,7 +181,7 @@ fn natural_service_death_triggers_cleanup_and_monitor_exit() {
     }
     let dir = tdir("natural");
     let names = write_dummies(&dir);
-    let mut service = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
     let _reap = ReapOnDrop(service_pid);
     let monitor = fork_monitor(
@@ -208,7 +217,7 @@ fn stop_signal_is_forwarded_then_grace_then_cleanup() {
     }
     let dir = tdir("forward");
     let names = write_dummies(&dir);
-    let mut service = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
     let _reap = ReapOnDrop(service_pid);
     let monitor = fork_monitor(
@@ -298,7 +307,7 @@ fn env_mode_monitor_with_no_files_exits_on_service_death() {
     if run_isolated() {
         return;
     }
-    let mut service = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
     let _reap = ReapOnDrop(service_pid);
     let monitor = fork_monitor(
@@ -327,7 +336,7 @@ fn pre_dead_service_triggers_immediate_cleanup_and_exit() {
     }
     let dir = tdir("predead");
     let names = write_dummies(&dir);
-    let mut service = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
     // Kill AND reap before the monitor starts: a zombie still answers
     // kill(pid, 0), so the monitor would correctly see "alive". After

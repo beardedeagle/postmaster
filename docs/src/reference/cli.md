@@ -139,7 +139,8 @@ $ postmaster setup --config <exec.json> [--recheck] [--unattended] [--force] [--
 | `--force` | Prompt to replace existing key files or re-seed Keychain items |
 | `--keys-dir <path>` | Override default keys directory |
 
-`--recheck` conflicts with `--force`.
+`--recheck` conflicts with `--force`. Use `postmaster exec --verify-keys`
+to check decryption before launch.
 
 Default keys directory:
 

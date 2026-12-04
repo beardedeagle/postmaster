@@ -286,9 +286,9 @@ The runtime dependencies are:
 - `security-framework` — macOS only (Security.framework keychain reads)
 - `zeroize` — secret memory wiping
 
-Bundle envelopes use Postmaster's AAD decoder with the released `ecies`
-curve/HKDF helpers and RustCrypto AES-GCM. This preserves existing ciphertext
-compatibility without an upstream AAD API dependency.
+Bundle envelopes use zeroizing key exchange from a pinned `ecies` 0.3.0
+revision. Postmaster's AAD decoder uses RustCrypto AES-GCM and decrypts into
+a zeroizing buffer while preserving the existing ciphertext format.
 
 The CLI parser uses the standard library. There is no async runtime, OpenSSL
 dependency, remote secret-store client, or plugin system. Each dependency
