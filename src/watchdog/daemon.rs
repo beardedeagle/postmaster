@@ -328,25 +328,13 @@ impl Daemon {
                     true
                 }
             };
-            let timeout = Timespec {
-                tv_sec: 0,
-                tv_nsec: 200_000_000,
+            let watches = self.capabilities.as_ref().map_or([None; 2], |caps| {
+                [caps.owner.as_ref(), caps.monitor.as_ref()]
+            });
+            match wait_for_activity(listener, watches, retry) {
+                Err(Errno::INTR) => continue,
+                result => result.map_err(|e| format!("watchdog poll: {e}"))?,
             };
-            {
-                let mut fds = vec![PollFd::new(listener, PollFlags::IN)];
-                if let Some(caps) = &self.capabilities {
-                    fds.extend(
-                        [caps.owner.as_ref(), caps.monitor.as_ref()]
-                            .into_iter()
-                            .flatten()
-                            .map(|watch| PollFd::new(watch, PollFlags::IN)),
-                    );
-                }
-                match poll(&mut fds, retry.then_some(&timeout)) {
-                    Err(Errno::INTR) => continue,
-                    result => result.map_err(|e| format!("watchdog poll: {e}"))?,
-                };
-            }
             match listener.accept() {
                 Ok((stream, _)) => {
                     if let Err(e) = self.handle(&stream) {
@@ -712,6 +700,30 @@ impl Daemon {
     }
 }
 
+fn wait_for_activity(
+    listener: &UnixListener,
+    watches: [Option<&Watch>; 2],
+    retry: bool,
+) -> Result<usize, Errno> {
+    let listen = PollFd::new(listener, PollFlags::IN);
+    if retry {
+        // A dead process may stay readable until cleanup succeeds.
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 200_000_000,
+        };
+        return poll(&mut [listen], Some(&timeout));
+    }
+    let mut fds = vec![listen];
+    fds.extend(
+        watches
+            .into_iter()
+            .flatten()
+            .map(|watch| PollFd::new(watch, PollFlags::IN)),
+    );
+    poll(&mut fds, None)
+}
+
 #[cfg(target_os = "macos")]
 fn reopen_payload(config: &ExecConfig) -> Result<OwnedFd, String> {
     let mount = config
@@ -757,6 +769,32 @@ mod tests {
     use super::*;
     use crate::test_util::temp_dir::TestDir;
     use std::os::unix::fs::OpenOptionsExt as _;
+
+    #[test]
+    fn an_exited_owner_wakes_normal_polling_but_not_recovery_backoff() {
+        let dir = TestDir::new("watchdog retry");
+        let listener = UnixListener::bind(dir.join("sock")).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read -r line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let identity = Identity::read(child.id()).unwrap().unwrap();
+        let watch = Watch::open(identity).unwrap().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let mut watched = [PollFd::new(&watch, PollFlags::IN)];
+        let deadline = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        assert_eq!(poll(&mut watched, Some(&deadline)).unwrap(), 1);
+        assert_eq!(
+            wait_for_activity(&listener, [Some(&watch), None], true),
+            Ok(0)
+        );
+    }
 
     #[test]
     fn restart_discards_an_interrupted_write_and_preserves_the_named_record() {
