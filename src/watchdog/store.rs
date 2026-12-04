@@ -15,9 +15,11 @@ use super::platform::StorageId;
 use crate::secret_files::{MANAGED_SENTINEL, check_file, clear_file_acl, read_dir_names};
 
 pub(crate) const ENROLLED: &str = ".postmaster-watchdog";
+const SINGLETON: &str = "owner";
 const GATE: &str = "gate";
 const STATE: &str = "state";
 const NEXT_STATE: &str = ".pm-state-next";
+const BOOTSTRAP: &[u8; 8] = b"PMWINIT1";
 const MARKER_LEN: usize = 48;
 const PRIVATE: Mode = Mode::RUSR.union(Mode::WUSR);
 const PIN: OFlags = OFlags::NOFOLLOW
@@ -32,19 +34,44 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub fn open(dir: &Path, uid: u32) -> Result<(Self, OwnedFd, bool), String> {
+    /// Lock the watchdog instance and open its lifecycle gate in the trusted directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails if custody, exclusive ownership, or gate initialization cannot be verified.
+    pub fn open(dir: &Path, uid: u32) -> Result<(Self, OwnedFd), String> {
         let canonical = crate::secret_files::validate_directory_path(dir)?;
         let fd = crate::secret_files::open_secrets_dir(&canonical)
             .map_err(|e| format!("watchdog control directory: {e}"))?;
         crate::secret_files::validate_projection(&fd, &canonical)?;
+        Self::open_pinned(fd, uid)
+    }
+
+    /// Open the control locks through a directory whose ancestry has already been verified.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory or locks cannot be verified, opened, or initialized.
+    pub(super) fn open_pinned(fd: OwnedFd, uid: u32) -> Result<(Self, OwnedFd), String> {
         check_control_dir(&fd, uid).map_err(|e| format!("watchdog control directory: {e}"))?;
 
-        let (singleton, _) = open_lock(&fd, "owner", uid)?;
+        let singleton = open_singleton(&fd, uid)?;
         fs::fcntl_lock(&singleton, FlockOperation::NonBlockingLockExclusive)
             .map_err(|e| format!("watchdog already active or singleton unavailable: {e}"))?;
-        let (lock, created) = open_lock(&fd, GATE, uid)?;
+        let lock = match fs::openat(&fd, GATE, PIN | OFlags::RDWR, Mode::empty()) {
+            Ok(lock) => lock,
+            Err(Errno::NOENT) => {
+                require_control_entries(&fd, &[SINGLETON, NEXT_STATE])?;
+                discard_uncommitted(&fd, uid)?;
+                // Publish the initialization stamp with the gate so neither can exist alone.
+                atomic_private(&fd, GATE, BOOTSTRAP, true)?;
+                fs::openat(&fd, GATE, PIN | OFlags::RDWR, Mode::empty())
+                    .map_err(|e| format!("watchdog lifecycle gate: {e}"))?
+            }
+            Err(e) => return Err(format!("watchdog lifecycle gate: {e}")),
+        };
         let control = Self::adopt(fd, lock, uid)?;
-        Ok((control, singleton, created))
+        Ok((control, singleton))
     }
 
     pub fn adopt(dir: OwnedFd, lock: OwnedFd, uid: u32) -> Result<Self, String> {
@@ -126,32 +153,29 @@ fn private_temporary(stat: &Stat, uid: u32) -> bool {
     owned_file(stat, uid) && stat.st_mode & 0o7177 == 0
 }
 
-fn open_lock(dir: impl AsFd, name: &str, uid: u32) -> Result<(OwnedFd, bool), String> {
+fn open_singleton(dir: impl AsFd, uid: u32) -> Result<OwnedFd, String> {
     let dir = dir.as_fd();
-    let (fd, created) = match fs::openat(
+    let fd = match fs::openat(
         dir,
-        name,
+        SINGLETON,
         PIN | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
         PRIVATE,
     ) {
         Ok(fd) => {
             clear_file_acl(&fd)?;
-            fs::fchmod(&fd, PRIVATE).map_err(|e| format!("watchdog {name}: {e}"))?;
-            (fd, true)
+            fs::fchmod(&fd, PRIVATE).map_err(|e| format!("watchdog {SINGLETON}: {e}"))?;
+            fd
         }
-        Err(Errno::EXIST) => (
-            fs::openat(dir, name, PIN | OFlags::RDWR, Mode::empty())
-                .map_err(|e| format!("watchdog {name}: {e}"))?,
-            false,
-        ),
-        Err(e) => return Err(format!("watchdog {name}: {e}")),
+        Err(Errno::EXIST) => fs::openat(dir, SINGLETON, PIN | OFlags::RDWR, Mode::empty())
+            .map_err(|e| format!("watchdog {SINGLETON}: {e}"))?,
+        Err(e) => return Err(format!("watchdog {SINGLETON}: {e}")),
     };
-    let info = fs::fstat(&fd).map_err(|e| format!("watchdog {name}: {e}"))?;
+    let info = fs::fstat(&fd).map_err(|e| format!("watchdog {SINGLETON}: {e}"))?;
     if !private(&info, uid) {
-        return Err(format!("watchdog {name}: untrusted lock file"));
+        return Err(format!("watchdog {SINGLETON}: untrusted lock file"));
     }
     crate::secret_files::validate_private_file_acl(&fd)?;
-    Ok((fd, created))
+    Ok(fd)
 }
 
 pub(super) struct Gate<'control>(&'control Control);
@@ -169,6 +193,48 @@ impl Drop for Gate<'_> {
 }
 
 impl Gate<'_> {
+    /// Verify whether this gate still permits the first state record to be created.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the stamp is unreadable, malformed, or accompanied by unexpected entries.
+    pub fn is_bootstrapping(&self) -> Result<bool, String> {
+        // Another open of the gate could release this process's POSIX lock on close.
+        let lock = &self.0.lock;
+        let size = fs::fstat(lock)
+            .map_err(|e| format!("watchdog initialization stamp: {e}"))?
+            .st_size;
+        if size == 0 {
+            return Ok(false);
+        }
+        let mut stamp = [0; BOOTSTRAP.len()];
+        if size != stamp.len() as i64
+            || rustix::io::pread(lock, stamp.as_mut_slice(), 0)
+                .map_err(|e| format!("watchdog initialization stamp: {e}"))?
+                != stamp.len()
+            || &stamp != BOOTSTRAP
+        {
+            return Err("invalid watchdog initialization stamp".into());
+        }
+        require_control_entries(&self.0.dir, &[SINGLETON, GATE, STATE, NEXT_STATE])?;
+        Ok(true)
+    }
+
+    /// Synchronize verified ownership before allowing admission.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the record or the lifecycle gate cannot be synchronized.
+    pub fn sync_enrollment(&self, bootstrapping: bool) -> Result<(), String> {
+        // Make the state durable before removing the proof that it can be created.
+        self.sync()?;
+        if bootstrapping {
+            fs::ftruncate(&self.0.lock, 0)
+                .map_err(|e| format!("watchdog initialization commit: {e}"))?;
+        }
+        fs::fsync(&self.0.lock).map_err(|e| format!("watchdog initialization commit: {e}"))
+    }
+
     /// Read the current named record each time, rather than retaining a replaced inode.
     pub fn read(&self) -> Result<Record, Errno> {
         let bytes = read_fixed::<RECORD_LEN>(&self.0.dir, STATE, self.0.uid)?;
@@ -186,10 +252,6 @@ impl Gate<'_> {
 
     pub fn discard_uncommitted(&self) -> Result<(), String> {
         discard_uncommitted(&self.0.dir, self.0.uid)
-    }
-
-    pub fn names(&self) -> Result<Vec<std::ffi::OsString>, String> {
-        read_dir_names(&self.0.dir).map_err(|e| format!("watchdog control entries: {e}"))
     }
 
     pub fn verify_payload(
@@ -345,6 +407,17 @@ fn temporary(name: &str) -> bool {
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     })
+}
+
+fn require_control_entries(dir: impl AsFd, allowed: &[&str]) -> Result<(), String> {
+    if read_dir_names(dir)
+        .map_err(|e| format!("watchdog control entries: {e}"))?
+        .iter()
+        .any(|name| !name.to_str().is_some_and(|name| allowed.contains(&name)))
+    {
+        return Err("watchdog enrollment requires a fresh control directory".into());
+    }
+    Ok(())
 }
 
 fn discard_uncommitted(dir: impl AsFd, uid: u32) -> Result<(), String> {
