@@ -44,10 +44,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Selects key sources in order. Missing systemd credentials allow the next
   source; file, Keychain, and environment sources are terminal and fail
   closed when unavailable or invalid.
-- Checks private key files through an opened descriptor for ownership and
-  restrictive permissions. It rejects final-component symlinks and private
-  key paths in the Nix store. On macOS, runtime loading and setup
-  rechecks reject untrusted read or mutation ACL grants without changing files.
+- Checks directory ancestry and opens private key files relative to their
+  pinned parent. Rejects final-component symlinks and private key paths in
+  the Nix store. Local key files require effective-user ownership and
+  owner-only permissions. On Linux, a root-owned systemd credential may
+  grant read-only access to the service UID through a POSIX ACL, with no
+  effective access for other users or groups. On macOS, runtime loading
+  and setup rechecks reject untrusted read or mutation ACL grants without
+  changing the key file.
 - Keeps runtime key loading and setup verification on the same
   ordered-source selection, file-custody, and key-variable naming rules.
   Environment loading skips non-UTF-8 entries.
@@ -150,9 +154,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Provides `postmaster exec --verify-keys` to check decryption before
   launching with keys that may be stale after rotation.
 - Provides interactive and unattended `postmaster setup` workflows.
-  Setup creates a `0700` keys directory, verifies owner-only key files,
-  and optionally seeds each required macOS Keychain account once. Credentials
-  mode validates without provisioning private keys or a keys directory.
+  Setup creates a `0700` keys directory and verifies owner-only key files.
+  On macOS, setup clears extended ACLs from new and existing keys directories
+  and can seed each required Keychain account once. Credentials mode validates
+  without provisioning private keys or a keys directory.
 - Provides `setup --recheck` for key-source accessibility checks and
   `--keys-dir` for an explicit key directory. `--force` re-prompts for
   key files or re-seeds Keychain items; force with unattended mode fails
