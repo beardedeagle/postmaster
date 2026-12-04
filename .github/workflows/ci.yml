@@ -37,4 +37,17 @@ jobs:
       - name: Quality gate (fmt, clippy, build, test)
         run: just ci-rust
 
+      - name: Install Nix
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-nix
+
+      - name: Check the Nix package and its systemd credential support
+        if: runner.os == 'Linux'
+        env:
+          NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
+        run: |
+          just flake-check
+          just test-nix-systemd
+          just flake-check-eval-all
+
 # The dependency-policy (cargo deny) job lives in security.yml.

@@ -253,13 +253,14 @@ references remain literal.
 
 - `credential` is **skippable**: if `$CREDENTIALS_DIRECTORY` is unset, or
   the named file doesn't exist under it, the launcher falls through to the
-  next entry in `keys`. If the file *does* exist, whatever
-  `KeyRing::load` returns (success or parse error) is final — a bad
-  keys file under an existing credential does not fall through.
+  next entry in `keys`. Loading a present credential is terminal, including
+  when its permissions or key contents are invalid.
   A set `$CREDENTIALS_DIRECTORY` must be absolute and nonempty. Existing
-  credential key files receive the same opened-inode ownership, permission,
-  type, and macOS ACL checks as file sources. Setup's access check follows the
-  same selection and custody rules without parsing key material.
+  credential key files use the same directory ancestry and regular-file checks
+  as file sources. On Linux, a root-owned credential may grant read-only access
+  to the service UID through a POSIX ACL. The ACL must grant no effective access
+  to other users or groups. Setup's access check follows the same custody rules
+  without parsing key material.
 - `file`, `keychain`, and `environment` are **terminal**: the first time
   one of these is reached, its result — success or failure — is the
   result of key-ring selection. There is no fallback past a terminal
@@ -468,13 +469,16 @@ process using the same account.
   source under `/nix/store` is refused outright, even before attempting
   to read it — the store is world-readable, so a private key living
   there is not private.
-- **Keys file permissions and ownership.** `KeyRing::load` opens the
-  keys file with `O_NOFOLLOW` and `fstat`s the fd to verify: no
-  group/world access (`mode & 0o077 == 0`), and owned by the current
-  euid. A world-readable or symlinked keys file fails closed. On macOS,
-  runtime loading and setup rechecks also reject ACL grants that let
-  principals other than root or the effective user read or modify the file.
-  These checks do not change the source file's ACL.
+- **Keys file custody.** Setup, recheck, and runtime loading require
+  directory ancestry owned by root or the effective user. Group- or
+  world-writable ancestors must be sticky. Trusted intermediate aliases
+  are allowed, and their targets are checked. The keys file is opened
+  relative to its pinned parent with `O_NOFOLLOW`, then checked for
+  regular-file type. A `file` source requires effective-user ownership and
+  owner-only permissions.
+  On macOS, setup clears extended ACLs from the keys directory. Runtime
+  loading and recheck reject untrusted access grants on the keys file
+  without changing its ACL.
 - **External binary verification.** Keychain access uses the
   Security.framework API in-process — no external binary is invoked for
   it. The external binaries postmaster does invoke (`/usr/bin/id`,

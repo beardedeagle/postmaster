@@ -44,6 +44,13 @@ Linux-target Clippy, a locked build, and tests.
 The `Quality (ubuntu-latest)` and `Quality (macos-latest)` checks are required
 on `main`.
 
+The Ubuntu check runs the native Rust suite and the sandboxed Nix package
+check. Tests named `native_key_files` exercise filesystem custody and Linux
+ACLs in the native Rust suite. The Nix sandbox runs the ACL permission tests
+against serialized fixtures. The Ubuntu check then runs `just test-nix-systemd`
+against the Nix-built binary to exercise kernel ACLs and real credential
+projection. That recipe requires Linux with systemd and non-interactive `sudo`.
+
 ```sh
 just ci-rust     # fmt-check, native/release/Linux clippy, build, test
 just ci          # ci-rust + nix flake check

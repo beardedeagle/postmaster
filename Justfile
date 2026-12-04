@@ -51,6 +51,13 @@ flake-check:
 flake-check-eval-all:
     nix flake check --all-systems --no-build
 
+# Run the Linux package outside the build sandbox with real systemd credentials.
+test-nix-systemd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    package=$(nix build --no-link --print-out-paths .#postmaster)
+    sudo -n python3 tests/systemd_credentials.py "$package/bin/postmaster"
+
 # =============================================================================
 # Docs
 # =============================================================================

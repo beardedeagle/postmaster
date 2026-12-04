@@ -6,8 +6,9 @@
 //! its failure fails the launcher.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use super::load::{KeyFileSource, load_from_source};
 use crate::adapter::KeyNaming;
 use crate::exec_config::{KeySourceSpec, validate_key_file_path};
 use crate::keys::KeyRing;
@@ -49,6 +50,14 @@ pub(crate) fn credential_path(name: &str) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// Load a resolved credential key file using its source-specific custody rules.
+///
+/// # Errors
+/// Returns an error if custody checks fail or the key ring cannot be read or parsed.
+pub(crate) fn load_credential(path: &Path, namings: &[KeyNaming]) -> Result<KeyRing, String> {
+    load_from_source(path, namings, KeyFileSource::Credential)
+}
+
 /// Ordered key-source selection. `credential` is skippable (no
 /// $CREDENTIALS_DIRECTORY or file absent ⇒ try next source); every other
 /// source is terminal: once selected, its failure fails the launcher.
@@ -69,7 +78,7 @@ pub fn load_ring(
         match spec {
             KeySourceSpec::Credential(name) => {
                 if let Some(path) = credential_path(name)? {
-                    return KeyRing::load(&path, namings);
+                    return load_credential(&path, namings);
                 }
             }
             KeySourceSpec::File(p) => {
@@ -104,7 +113,7 @@ mod tests {
     use crate::test_util::ENV_LOCK;
 
     #[test]
-    fn load_ring_credential_is_skippable() {
+    fn native_key_files_credential_source_is_skippable() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::test_util::temp_dir::TestDir::new("credential-fallback");
         let keys = dir.join("keys");
@@ -261,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn load_ring_file_is_terminal() {
+    fn native_key_files_file_source_is_terminal() {
         // file source with a nonexistent path should return an error
         // immediately, NOT fall through to the next source. We verify this
         // by putting a valid "environment" source after the bad file source:
@@ -384,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn load_ring_credential_loads_present_file() {
+    fn native_key_files_credential_loads_present_file() {
         // The positive credential leg — a present, well-formed credential file loads
         // through the same selection path the negative legs reject.
         use std::os::unix::fs::PermissionsExt;

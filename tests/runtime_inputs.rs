@@ -111,7 +111,7 @@ fn dotenv_private_key_output_names_fail_explicitly() {
 }
 
 #[test]
-fn config_and_bundle_fifos_fail_without_waiting_for_a_writer() {
+fn launch_input_fifos_fail_without_waiting_for_a_writer() {
     let dir = common::tmpdir("regular-launch-inputs");
     let fifo = dir.join("fifo");
     assert!(
@@ -139,16 +139,71 @@ fn config_and_bundle_fifos_fail_without_waiting_for_a_writer() {
             .to_string(),
     )
     .unwrap();
-    for path in [&fifo, &config] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
+    let keys_config = dir.join("keys-fifo.json");
+    let env = common::write_env_file(&dir, ".env", &["LABEL=fixture".into()]);
+    fs::write(
+        &keys_config,
+        serde_json::json!({"mode":"env", "keys":[{"file":fifo}], "env_files":[env]}).to_string(),
+    )
+    .unwrap();
+    let postmaster = env!("CARGO_BIN_EXE_postmaster");
+    for path in [&fifo, &config, &keys_config] {
+        let mut command = Command::new(postmaster);
         command
             .args(["exec", "--config"])
             .arg(path)
-            .args(["--", "/usr/bin/true"]);
+            .args(["--", postmaster, "help"]);
         let output = bounded_output(command);
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("not a regular file"), "{stderr}");
+        if path == &keys_config {
+            assert!(stderr.contains("keys file "), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn file_key_sources_require_trusted_ancestry() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = common::tmpdir("key-ancestry");
+    let parent = dir.join("parent");
+    fs::create_dir(&parent).unwrap();
+    common::write_keys_file(&parent, "", &[common::TEST_SK_HEX]);
+    std::os::unix::fs::symlink("parent", dir.join("alias")).unwrap();
+    common::write_env_file(&dir, ".env", &["LABEL=fixture".into()]);
+    let config = dir.join("exec.json");
+    fs::write(
+        &config,
+        r#"{"mode":"env","keys":[{"file":"alias/.env.keys"}],"env_files":[".env"]}"#,
+    )
+    .unwrap();
+    let postmaster = env!("CARGO_BIN_EXE_postmaster");
+    for (mode, allowed) in [(0o700, true), (0o777, false), (0o1777, true)] {
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+        for (command, options) in [
+            ("setup", &["--unattended", "--keys-dir", "managed"][..]),
+            ("setup", &["--recheck"][..]),
+            ("exec", &["--", postmaster, "help"][..]),
+        ] {
+            let mut child = Command::new(postmaster);
+            child
+                .args([command, "--config"])
+                .arg(&config)
+                .args(options)
+                .current_dir(dir.as_path());
+            let out = bounded_output(child);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                allowed,
+                "{command} {mode:o}: {stderr}"
+            );
+            if !allowed {
+                assert!(stderr.contains("permits untrusted replacement"), "{stderr}");
+            }
+        }
     }
 }
 
@@ -191,27 +246,40 @@ fn systemd_credentials_require_regular_existing_files_without_reading_values() {
     let credentials = dir.join("credentials");
     fs::create_dir(&credentials).unwrap();
     let credential = credentials.join("DB");
-    for kind in ["missing", "directory", "empty-file"] {
+    let postmaster = env!("CARGO_BIN_EXE_postmaster");
+    for kind in ["missing", "directory", "symlink", "empty-file"] {
         match kind {
             "directory" => fs::create_dir(&credential).unwrap(),
-            "empty-file" => {
+            "symlink" => {
                 fs::remove_dir(&credential).unwrap();
+                let target = credentials.join("DB.target");
+                fs::write(&target, b"").unwrap();
+                std::os::unix::fs::symlink(target, &credential).unwrap();
+            }
+            "empty-file" => {
+                fs::remove_file(&credential).unwrap();
                 fs::write(&credential, b"").unwrap();
             }
             _ => {}
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
+        let mut command = Command::new(postmaster);
         command
             .args(["exec", "--config"])
             .arg(&config)
-            .args(["--", "/usr/bin/true"])
+            .args(["--", postmaster, "help"])
             .env("CREDENTIALS_DIRECTORY", &credentials);
         let output = bounded_output(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
             output.status.success(),
             kind == "empty-file",
-            "{kind}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "{kind}: {stderr}"
         );
+        if kind == "symlink" {
+            assert!(
+                stderr.contains("credential is not a regular file"),
+                "{stderr}"
+            );
+        }
     }
 }

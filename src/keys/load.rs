@@ -1,19 +1,60 @@
-//! `.env.keys` loading with type, ownership, and access checks on the opened inode.
+//! `.env.keys` loading with directory custody and opened-inode checks.
 
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use zeroize::Zeroizing;
 
 use super::KeyRing;
 use crate::adapter::KeyNaming;
+use crate::secret_files::{open_secrets_dir, validate_directory_path, validate_projection};
 
-/// Open a regular, private, owned keys file and validate the opened inode.
-pub(super) fn open_private_file(path: &Path) -> Result<std::fs::File, String> {
+/// Key file custody policy selected by configuration.
+pub(super) enum KeyFileSource {
+    File,
+    Credential,
+}
+
+/// Validate the key file's directory ancestry and open its parent.
+///
+/// # Errors
+///
+/// Returns an error if the parent is inaccessible, fails custody checks, or
+/// no longer names the opened directory.
+pub(super) fn open_key_file_parent(path: &Path) -> Result<OwnedFd, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = validate_directory_path(parent)?;
+    let dir_fd =
+        open_secrets_dir(&parent).map_err(|e| format!("{}: parent: {e}", path.display()))?;
+    validate_projection(&dir_fd, &parent)?;
+    Ok(dir_fd)
+}
+
+/// Open a regular keys file relative to its parent and check its source's custody rules.
+///
+/// # Errors
+///
+/// Returns an error for an invalid path, inaccessible or untrusted ancestry,
+/// or an opened inode that fails type, ownership, permission, or ACL checks.
+pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::fs::File, String> {
+    // A trailing slash or `/.` must still require a directory, as with open(path).
+    let name = path
+        .file_name()
+        .filter(|name| {
+            path.as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+        })
+        .ok_or_else(|| format!("keys file {}: not a regular file", path.display()))?;
+    let dir_fd = open_key_file_parent(path)?;
     let oflags = rustix::fs::OFlags::RDONLY
         | rustix::fs::OFlags::NOFOLLOW
         | rustix::fs::OFlags::CLOEXEC
         | rustix::fs::OFlags::NONBLOCK;
-    let fd = rustix::fs::open(path, oflags, rustix::fs::Mode::empty()).map_err(|e| {
+    let fd = rustix::fs::openat(&dir_fd, name, oflags, rustix::fs::Mode::empty()).map_err(|e| {
         format!(
             "keys file {}: {e} (refusing to follow a symlink)",
             path.display()
@@ -29,6 +70,16 @@ pub(super) fn open_private_file(path: &Path) -> Result<std::fs::File, String> {
             path.display()
         ));
     }
+    let euid = rustix::process::geteuid().as_raw();
+    #[cfg(target_os = "linux")]
+    if matches!(source, KeyFileSource::Credential) && stat.st_uid == 0 && euid != 0 {
+        validate_root_credential_acl(&fd, euid)
+            .map_err(|e| format!("keys file {}: {e}", path.display()))?;
+        return Ok(std::fs::File::from(fd));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = source;
+
     let mode = rustix::fs::Mode::from_bits_truncate(stat.st_mode);
     // Reject group or world accessibility. 0o077 masks both RWXG and RWXO.
     if mode.intersects(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO) {
@@ -38,7 +89,6 @@ pub(super) fn open_private_file(path: &Path) -> Result<std::fs::File, String> {
             stat.st_mode
         ));
     }
-    let euid = rustix::process::geteuid().as_raw();
     if stat.st_uid != euid {
         return Err(format!(
             "keys file {}: owned by uid {} but postmaster euid is {euid} (fail closed)",
@@ -51,9 +101,94 @@ pub(super) fn open_private_file(path: &Path) -> Result<std::fs::File, String> {
     Ok(std::fs::File::from(fd))
 }
 
+#[cfg(target_os = "linux")]
+const ACCESS_ACL: &str = "system.posix_acl_access";
+#[cfg(target_os = "linux")]
+const INVALID_ACL: &str = "invalid credential access ACL";
+
+#[cfg(target_os = "linux")]
+fn validate_root_credential_acl(fd: impl std::os::fd::AsFd, euid: u32) -> Result<(), String> {
+    let read_error = |e| format!("cannot read credential access ACL: {e}");
+    let len = rustix::fs::fgetxattr_query(&fd, ACCESS_ACL).map_err(read_error)?;
+    if len > 65_536 {
+        return Err(INVALID_ACL.into());
+    }
+    let mut acl = Vec::with_capacity(len);
+    rustix::fs::fgetxattr(&fd, ACCESS_ACL, rustix::buffer::spare_capacity(&mut acl))
+        .map_err(read_error)?;
+    validate_credential_access(&acl, euid)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_credential_access(acl: &[u8], euid: u32) -> Result<(), String> {
+    // Linux exposes access ACLs in the format defined by linux/posix_acl_xattr.h.
+    const USER_OBJ: u16 = 0x01;
+    const USER: u16 = 0x02;
+    const GROUP_OBJ: u16 = 0x04;
+    const GROUP: u16 = 0x08;
+    const MASK: u16 = 0x10;
+    const OTHER: u16 = 0x20;
+    const READ: u16 = 0o4;
+    const UNTRUSTED: &str = "credential ACL grants untrusted access";
+
+    let Some(([2, 0, 0, 0], payload)) = acl.split_first_chunk::<4>() else {
+        return Err(INVALID_ACL.into());
+    };
+    let (entries, []) = payload.as_chunks::<8>() else {
+        return Err(INVALID_ACL.into());
+    };
+
+    let mut mask = None;
+    let mut service = None;
+    let mut untrusted = 0;
+    for &[tag_lo, tag_hi, perm_lo, perm_hi, id_0, id_1, id_2, id_3] in entries {
+        let tag = u16::from_le_bytes([tag_lo, tag_hi]);
+        let permissions = u16::from_le_bytes([perm_lo, perm_hi]);
+        let id = u32::from_le_bytes([id_0, id_1, id_2, id_3]);
+        if permissions > 0o7 {
+            return Err(INVALID_ACL.into());
+        }
+        match tag {
+            USER_OBJ => {}
+            USER if id == 0 => {}
+            USER if id == euid => {
+                if service.replace(permissions).is_some() {
+                    return Err(INVALID_ACL.into());
+                }
+            }
+            USER | GROUP_OBJ | GROUP => untrusted |= permissions,
+            MASK if mask.is_none() => mask = Some(permissions),
+            OTHER if permissions == 0 => {}
+            OTHER => return Err(UNTRUSTED.into()),
+            _ => return Err(INVALID_ACL.into()),
+        }
+    }
+    // The mask limits named users and groups. It does not limit the other entry.
+    let mask = mask.ok_or(INVALID_ACL)?;
+    if untrusted & mask != 0 {
+        return Err(UNTRUSTED.into());
+    }
+    if service.unwrap_or(0) & mask != READ {
+        return Err("credential ACL must grant the service user read-only access".into());
+    }
+    Ok(())
+}
+
 /// Implementation of [`KeyRing::load`].
 pub(super) fn load(path: &Path, namings: &[KeyNaming]) -> Result<KeyRing, String> {
-    let file = open_private_file(path)?;
+    load_from_source(path, namings, KeyFileSource::File)
+}
+
+/// Read a key ring after validating the opened file for its configured source.
+///
+/// # Errors
+/// Returns an error for rejected custody, unreadable contents, or invalid key data.
+pub(super) fn load_from_source(
+    path: &Path,
+    namings: &[KeyNaming],
+    source: KeyFileSource,
+) -> Result<KeyRing, String> {
+    let file = open_key_file(path, source)?;
     let contents = crate::server::read_capped(file, path)?;
     let iter = dotenvy::from_read_iter(contents.as_slice());
     let mut pairs = Vec::new();
@@ -66,12 +201,76 @@ pub(super) fn load(path: &Path, namings: &[KeyNaming]) -> Result<KeyRing, String
     KeyRing::from_pairs(pairs, namings).map_err(|e| format!("keys file {}: {e}", path.display()))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::unwrap_used)]
+mod acl_tests {
+    use super::validate_credential_access;
+
+    #[test]
+    fn credential_access_limits_effective_permissions_to_the_service_user() {
+        check_effective_access(validate_credential_access);
+    }
+
+    pub(super) fn check_effective_access(validate: impl Fn(&[u8], u32) -> Result<(), String>) {
+        let service_uid = 42;
+        let no_id = u32::MAX;
+        let baseline = [
+            (0x01, 0o4, no_id),
+            (0x02, 0o4, service_uid),
+            (0x04, 0, no_id),
+            (0x10, 0o4, no_id),
+            (0x20, 0, no_id),
+        ];
+        let check = |entries: &[(u16, u16, u32)]| {
+            let mut acl = [2, 0, 0, 0].to_vec();
+            for &(tag, permissions, id) in entries {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(permissions.to_le_bytes());
+                acl.extend(id.to_le_bytes());
+            }
+            validate(&acl, service_uid)
+        };
+        check(&baseline).unwrap();
+
+        let mut with_extra_user = baseline.to_vec();
+        with_extra_user.insert(2, (0x02, 0o2, 43));
+        check(&with_extra_user).unwrap(); // The ACL mask removes this grant.
+        with_extra_user[2].1 = 0o4;
+        assert!(check(&with_extra_user).is_err());
+
+        let mut with_extra_group = baseline.to_vec();
+        with_extra_group.insert(3, (0x08, 0o4, 43));
+        assert!(check(&with_extra_group).is_err());
+
+        let mut writable = baseline;
+        writable[1].1 = 0o6;
+        writable[3].1 = 0o6;
+        assert!(check(&writable).is_err());
+
+        let mut public = baseline;
+        public[4].1 = 0o4;
+        assert!(check(&public).is_err());
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, unused_qualifications)]
-mod tests {
+mod native_key_files {
     use super::*;
     use crate::keys::tests::{tdir, with_temp_keys};
     use std::io::Write;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn root_credential_acl_limits_effective_access_to_the_service_user() {
+        // Test the kernel ACL reader independently of the current mount's ACL support.
+        let file =
+            rustix::fs::memfd_create("credential-acl", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        super::acl_tests::check_effective_access(|acl, service_uid| {
+            rustix::fs::fsetxattr(&file, ACCESS_ACL, acl, rustix::fs::XattrFlags::empty()).unwrap();
+            validate_root_credential_acl(&file, service_uid)
+        });
+    }
 
     #[test]
     #[cfg(target_os = "macos")]
@@ -213,6 +412,20 @@ mod tests {
             Err(e) if e.contains("not a regular file") => {}
             other => panic!("expected not-a-regular-file error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn load_rejects_regular_key_paths_with_directory_suffixes() {
+        with_temp_keys(
+            &format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32)),
+            |path| {
+                for suffix in ["/", "/."] {
+                    let mut invalid = path.as_os_str().to_os_string();
+                    invalid.push(suffix);
+                    assert!(KeyRing::load(Path::new(&invalid), &[KeyNaming::Env]).is_err());
+                }
+            },
+        );
     }
 
     #[test]
