@@ -68,8 +68,8 @@ $ postmaster --help
   keychain (macOS), validate environment. Idempotent.
 - `setup --recheck` — verify key source accessibility without decrypting
 - `cleanup` — remove plaintext secret files after child exits
-- `watchdog` — recover an enrolled service's file cleanup independently
-  of its launch monitor on Linux and macOS
+- `watchdog` — clean up projected files after an enrolled service exits,
+  even if its monitor exits first. See [watchdog setup](docs/src/reference/cli.md#watchdog).
 
 ## Injection modes
 

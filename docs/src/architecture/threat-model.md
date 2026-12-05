@@ -532,7 +532,7 @@ The **sibling launch monitor** attempts to remove projected files when it
 observes service exit, and logs unlink failures. Integrations can wire
 `postmaster cleanup --config <exec.json>` to `ExecStopPost` or tear down the
 ramdisk through the `postmaster-ramdisk` launchd job. Startup pruning also
-attempts to remove stale files before writing new ones.
+attempts to remove stale files before writing new ones in standalone projections.
 
 A `TerminationGuard` blocks SIGTERM/SIGINT/SIGHUP/SIGQUIT across the
 write window on both platforms when masking succeeds. Masking failures
@@ -556,10 +556,10 @@ unreaped zombie does not delay the fallback.
 On systemd the monitor receives its own copy of cgroup-wide stop signals.
 On launchd, signals go to the job's main process, so the monitor primarily
 watches for exit and attempts cleanup. macOS forwarding uses `kill(2)` and
-retains a PID-reuse risk because Darwin has no pidfd. Ramdisk teardown at job stop
-provides a separate cleanup path. If the monitor dies first or leaves files
-behind, cleanup depends on `ExecStopPost`, ramdisk teardown, or the next
-launch's `prune_stale`.
+retains a PID-reuse risk because Darwin has no pidfd. In standalone
+projections, `ExecStopPost`, ramdisk teardown, or startup pruning can
+remove files left by the monitor. Enrolled projections have an independent
+watchdog.
 
 ### Shared `secrets_dir` (multi-tenant misuse) — Documented contract
 
@@ -571,27 +571,33 @@ the replacement value by opening that path. The sentinel identifies the
 managed directory, so bindings must give each service its own directory or
 private mount.
 
-Cleanup and pruning require the managed sentinel and removable files to be
-regular, owned by the effective user, and single-linked. Standalone cleanup
-validates directory ancestry before deleting. Unsafe entries are retained and
-reported. A failed materialization removes safe prior plaintext as well as files
-written by that launch; unlink failures are logged.
+Standalone cleanup and pruning require the managed sentinel and removable
+files to be regular, owned by the effective user, and single-linked.
+Standalone cleanup validates directory ancestry before deleting. Unsafe
+entries are retained and reported. A failed standalone materialization
+attempts to remove safe prior plaintext as well as files written by that
+launch.
 
 ### Independent watchdog cleanup
 
-For enrolled file-writing launches, the watchdog and launch monitor share
-one ownership record. The watchdog registers the opened payload directory
-before secret resolution. It verifies the owner and the current generation
-under the lifecycle lock before authorizing publication or cleanup. A late
-exit event or deferred cleanup from an older generation cannot delete a
-replacement's files.
+The launcher registers the open secrets directory before resolving secrets.
+The watchdog and monitor share an ownership record for that launch. Writes
+and cleanup check the recorded generation and the directory under the
+lifecycle lock. This protects a new launch's files from an old monitor
+that runs late.
+
+The watchdog verifies all candidate files before unlinking. Published
+files must remain regular, service-owned, single-linked, and mode `0600`.
+An unexpected entry blocks reconciliation and can delay the next launch.
 
 On Linux, systemd retains the verified tmpfs and process descriptors across
-watchdog restarts. On macOS, the watchdog checks the saved mount, directory,
-and enrollment identities before reopening its watch. Both preserve live
-owners. Unavailable storage, invalid state, or indeterminate process identity
-can block cleanup and another launch. Clearing systemd's descriptor store
-can require operator recovery even if the tmpfs pathname is visible.
+watchdog restarts. On macOS, the watchdog verifies the reopened directory
+against the saved mount, directory, and enrollment identities. Both leave
+the files in place while their owner is live and has not aborted. Cleanup
+and new launches can stall if storage is unavailable, the record is
+invalid, or the watchdog cannot verify the owner. Clearing systemd's
+descriptor store can require operator recovery even if the tmpfs pathname
+is visible.
 
 The watchdog handles control metadata and holds a directory descriptor. It
 does not resolve private keys or read payload values. A process with the same

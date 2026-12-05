@@ -44,8 +44,8 @@ plaintext in its environment or files":
 
 2. **Injection.** Postmaster injects decrypted values into the child
    via one of three modes: environment variables (`env`), files on a
-   RAM-backed filesystem (`files`), or systemd credentials
-   (`credentials`).
+   RAM-backed filesystem (`files`), or file pointers to credentials supplied
+   by systemd or fetched over local sockets (`credentials`).
 
 3. **Launch.** Postmaster calls `execvp` to replace its process image
    with the target binary. The child IS `MainPID` from its first
@@ -53,8 +53,8 @@ plaintext in its environment or files":
 
 4. **Cleanup.** Postmaster provides a `cleanup` subcommand that
    removes plaintext secret files from the secrets directory after
-   the child exits. Wired to `ExecStopPost` in systemd; the ramdisk
-   destruction handles this on macOS.
+   the service exits. An optional watchdog handles cleanup if the launch
+   monitor exits first.
 
 5. **Validation.** Postmaster provides `exec --check` for config shape
    validation (CI) and `setup --recheck` for key source access and custody
@@ -192,7 +192,8 @@ remote systems.
 ### Stage 4: Materialization (postmaster)
 
 Postmaster decrypts local inputs and projects the resulting values into the
-application's environment or files.
+application's environment or files. For an enrolled projection, the launcher
+registers the opened directory with its watchdog before resolving secrets.
 
 - Decrypts `.env` files via the `ecies` crate (native Rust, offline)
 - Decrypts `postmaster_bundle` entries with name-bound AES-GCM AAD
@@ -221,18 +222,21 @@ key source to avoid this exposure. The credential daemon is a separate,
 long-lived process that retains its key ring for requests.
 
 The service manager (systemd/launchd) supervises the service from this
-point. On Linux, integrations can run `postmaster cleanup` through
-`ExecStopPost` to remove files left after the service exits. On macOS,
-stopping the ramdisk job can tear down the storage.
+point. For an enrolled projection, the launcher arms the monitor with its
+[watchdog](../reference/cli.md#watchdog) before `execvp`. The watchdog runs
+as a separate job. It can remove the recorded launch's files after the
+service exits, even if the monitor exited first. On Linux, integrations can
+run `postmaster cleanup` through `ExecStopPost` to remove leftover files.
+On macOS, stopping the ramdisk job can tear down the storage.
 
 ## Implementation
 
 Postmaster uses Rust edition 2024, RustCrypto, and no async runtime or OpenSSL.
 Linux uses rustix's `linux_raw` backend, with narrow libc calls for `fork`
-and inherited-socket validation before fd adoption.
-macOS uses libc for peer checks, signal handling, kqueue, and anti-debug
-hardening. Each unsafe site has a SAFETY comment and an entry in the
-[unsafe-code registry](../unsafe-code/index.md).
+and for validating peer identity and inherited descriptors.
+macOS uses libc for peer checks, signal handling, kqueue, watchdog identity
+checks, and anti-debug hardening. Each unsafe site has a SAFETY comment
+and an entry in the [unsafe-code registry](../unsafe-code/index.md).
 
 The binary serves decrypted values as systemd `LoadCredential=` AF_UNIX
 sources or projects them before `execvp`. systemd's contract for socket sources
@@ -254,11 +258,11 @@ owning the same per-(service,key) socket paths itself; the syscall layer
 is `cfg`-gated (`SO_PEERCRED`→`getpeereid`, `prctl`/`mlockall`→core-limit +
 `PT_DENY_ATTACH`).
 
-The binary has five entry points: the default daemon (`--bind`/
-socket-activated `serve`), `fetch` (the local socket client), `exec`
-(decrypt + inject + `execvp`), `setup` (idempotent environment
-verification and key provisioning), and `cleanup` (plaintext file
-removal for `ExecStopPost`). Its config schema, key-source precedence,
+The binary serves credentials by default through `--bind` or socket
+activation. It also provides `fetch` for local sockets, `exec` for
+materialization and launch, `setup` for key provisioning and verification,
+`cleanup` for plaintext file removal, and `watchdog` for independent
+cleanup of enrolled projections. Its config schema, key-source precedence,
 and per-mode injection rules are the cross-binding contract at
 [Launcher contract](../reference/launcher-contract.md).
 

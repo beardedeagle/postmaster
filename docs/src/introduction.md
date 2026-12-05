@@ -71,7 +71,9 @@ protection. The application keeps access to the secrets it uses.
    when it observes service exit.
 
 4. **Cleans up** — `postmaster cleanup` removes plaintext secret files
-   after the child exits, wired to `ExecStopPost` in systemd.
+   after the service exits. For an enrolled service, a
+   [watchdog](reference/cli.md#watchdog) can remove the files even if its
+   monitor exits first.
 
 ## How Postmaster works
 

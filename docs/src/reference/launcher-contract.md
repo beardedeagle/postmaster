@@ -215,17 +215,19 @@ omits the field. `strict` defaults to `true`; credentials mode rejects
 The systemd credentials path, selected by empty `sockets`, also rejects
 `secrets_dir`, `verify_ramdisk`, and `watchdog_socket`. These fields apply
 only when Postmaster writes plaintext files. The JSON Schema covers these
-field rules; the parser
-also checks that socket mappings match `credential_keys` exactly.
+mode rules. The parser also checks that socket mappings match
+`credential_keys` exactly.
 
 **Watchdog-managed directories.** The launcher registers the opened
-directory before resolving or publishing secrets. A single owner can
-publish, and only cleanup authorized for that owner can unlink its files.
+directory before resolving or publishing secrets. Enrollment requires an
+absolute `secrets_dir` and, on macOS, an absolute `verify_ramdisk` path.
+A single owner can publish, and only cleanup authorized for that owner
+can unlink its files.
 The watchdog must arm the monitor before the launcher replaces itself.
 Child PID, signal handling, and the projected paths and permissions stay
 the same. The watchdog rejects a launch if it cannot prove custody or
-reconcile the previous generation. `exec --check` still checks shape
-without connecting. See [watchdog setup](cli.md#watchdog).
+reconcile the previous generation. `exec --check` validates these path
+requirements without connecting. See [watchdog setup](cli.md#watchdog).
 
 ## Key-source list (`keys`)
 
