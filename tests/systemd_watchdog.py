@@ -282,12 +282,15 @@ def _drop_payload(binary, plan):
 
 def _discard_store(binary, plan, user, watchdog):
     _systemctl("stop", watchdog)
-    if _properties(watchdog, "LoadState")["LoadState"] == "not-found":
-        # A collected transient unit takes its descriptor store with it.
-        _start_watchdog(binary, plan, user, watchdog)
-    else:
-        _systemctl("clean", "--what=fdstore", watchdog)
-        _systemctl("start", watchdog)
+    clean = _systemctl("clean", "--what=fdstore", watchdog, check=False)
+    if clean.returncode and _properties(watchdog, "LoadState")["LoadState"] != "not-found":
+        clean.check_returncode()
+    # An empty descriptor store no longer keeps the stopped transient unit loaded.
+    _wait(
+        "watchdog transient unit to unload",
+        lambda: _properties(watchdog, "LoadState")["LoadState"] == "not-found",
+    )
+    _start_watchdog(binary, plan, user, watchdog)
     if _store_count(watchdog) != 0:
         raise RuntimeError("could not discard the watchdog's retained descriptors")
 
