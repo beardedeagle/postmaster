@@ -49,7 +49,10 @@ check. Tests named `native_key_files` exercise filesystem custody and Linux
 ACLs in the native Rust suite. The Nix sandbox runs the ACL permission tests
 against serialized fixtures. The Ubuntu check then runs `just test-nix-systemd`
 against the Nix-built binary to exercise kernel ACLs and real credential
-projection. That recipe requires Linux with systemd and non-interactive `sudo`.
+projection and `just test-nix-systemd-watchdog` to exercise recovery under
+systemd. Both recipes require Linux with systemd and non-interactive `sudo`.
+The macOS check runs `just test-launchd-watchdog` as a non-root user with a
+GUI launchd domain and access to create disposable HFS+ RAM disks.
 
 ```sh
 just ci-rust     # fmt-check, native/release/Linux clippy, build, test

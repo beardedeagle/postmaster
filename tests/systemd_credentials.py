@@ -96,7 +96,10 @@ def _prepare(fixture, uid, gid):
         )
 
 
-def _check(fixture, label, credential_dir, *, kind="credential", rejection=None):
+def _check(
+    fixture, label, credential_dir, *, kind="credential", rejection=None,
+    require_locked_server=False,
+):
     binary = fixture / "postmaster"
     socket = fixture / "work/label.sock"
     env = {**os.environ, "CREDENTIALS_DIRECTORY": str(credential_dir)}
@@ -141,6 +144,9 @@ def _check(fixture, label, credential_dir, *, kind="credential", rejection=None)
 
     for command in commands[:2]:
         _run(*command, env=env)
+    if require_locked_server:
+        # Leave room for the server's startup mappings and too little for a new worker stack.
+        env["RUST_MIN_STACK"] = str(64 * 1024 * 1024)
     with subprocess.Popen(commands[2], env=env) as daemon:
         try:
             deadline = time.monotonic() + 5
@@ -148,6 +154,18 @@ def _check(fixture, label, credential_dir, *, kind="credential", rejection=None)
                 if daemon.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError(f"{label}: daemon did not bind its socket")
                 time.sleep(0.05)
+            if require_locked_server:
+                status = Path(f"/proc/{daemon.pid}/status").read_text(encoding="utf-8")
+                locked = next(
+                    (
+                        int(line.split()[1])
+                        for line in status.splitlines()
+                        if line.startswith("VmLck:")
+                    ),
+                    0,
+                )
+                if locked <= 0:
+                    raise RuntimeError(f"{label}: server memory locking is inactive")
             result = _run(binary, "fetch", socket, env=env, capture_output=True)
             if result.stdout != VALUE:
                 raise RuntimeError(f"{label}: fetch returned an unexpected value")
@@ -155,7 +173,8 @@ def _check(fixture, label, credential_dir, *, kind="credential", rejection=None)
             daemon.kill()
             daemon.wait(timeout=5)
             socket.unlink(missing_ok=True)
-    print(f"{label}: recheck, exec and daemon fetch passed", flush=True)
+    memory = " with memory locking active" if require_locked_server else ""
+    print(f"{label}: recheck, exec and daemon fetch passed{memory}", flush=True)
 
 
 def _service(fixture, uid):
@@ -164,7 +183,7 @@ def _service(fixture, uid):
     credential_dir = os.environ.get("CREDENTIALS_DIRECTORY")
     if not credential_dir or not Path(credential_dir).is_absolute():
         raise RuntimeError("systemd did not supply an absolute credential directory")
-    _check(fixture, "systemd LoadCredential", credential_dir)
+    _check(fixture, "systemd LoadCredential", credential_dir, require_locked_server=True)
     _check(fixture, "root-owned 0440 credential", fixture / "private")
     for name in ("shared-user", "shared-group", "public"):
         _check(
@@ -222,6 +241,7 @@ def _main(binary):
             cleanup.callback(unit_file.unlink)
             handle.write(
                 "[Service]\nType=oneshot\nTimeoutStartSec=45s\nTimeoutStopSec=5s\n"
+                "LimitMEMLOCK=16M\n"
                 f"User={user}\nLoadCredential=keyring:{fixture / 'source.keys'}\n"
                 f"ExecStart=/usr/bin/python3 -I {script} --service {identity.pw_uid}\n"
             )

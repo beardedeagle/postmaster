@@ -1,11 +1,14 @@
 """Exercise managed cleanup with a packaged Postmaster binary and real systemd."""
 
+import array
 import errno
 import json
 import os
 import pwd
 import select
+import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -223,7 +226,15 @@ def _expect_payload(directory, user, expected, original=None):
     return identity
 
 
-def _start_watchdog(binary, plan, user, watchdog):
+def _start_watchdog(binary, plan, user, watchdog, *, drop_payload=False):
+    command = (binary, "watchdog", "--config", plan)
+    if drop_payload:
+        probe = plan.with_name("watchdog-fixture.py")
+        shutil.copyfile(__file__, probe)
+        probe.chmod(0o644)
+        command = (
+            "/usr/bin/python3", "-I", probe, "--drop-payload", binary, plan,
+        )
     _start(
         watchdog,
         user,
@@ -235,11 +246,38 @@ def _start_watchdog(binary, plan, user, watchdog):
             "Restart=on-failure",
             "RestartSec=250ms",
         ),
-        binary,
-        "watchdog",
-        "--config",
-        plan,
+        *command,
     )
+
+
+def _drop_payload(binary, plan):
+    # Only the watchdog MainPID may alter its store. Keep that PID across exec.
+    names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+    for index, name in enumerate(names):
+        if name.endswith("-storage"):
+            if len(names) != 3 or int(os.environ["LISTEN_PID"]) != os.getpid():
+                raise RuntimeError("expected the watchdog's three retained descriptors")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+                notify.settimeout(3)
+                notify.connect(os.environ["NOTIFY_SOCKET"])
+                notify.sendall(f"FDSTOREREMOVE=1\nFDNAME={name}".encode())
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, "rb") as reader:
+                    with os.fdopen(write_fd, "wb") as writer:
+                        rights = array.array("i", [writer.fileno()])
+                        notify.sendmsg([b"BARRIER=1"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
+                    poller = select.poll()
+                    poller.register(reader, select.POLLHUP)
+                    if poller.poll(3000) != [(reader.fileno(), select.POLLHUP)]:
+                        raise RuntimeError("systemd did not acknowledge descriptor removal")
+            for fd in range(3 + index, 3 + len(names) - 1):
+                os.dup2(fd + 1, fd)
+            os.close(3 + len(names) - 1)
+            del names[index]
+            os.environ["LISTEN_FDNAMES"] = ":".join(names)
+            os.environ["LISTEN_FDS"] = str(len(names))
+            break
+    os.execv(binary, [binary, "watchdog", "--config", plan])
 
 
 def _discard_store(binary, plan, user, watchdog):
@@ -254,8 +292,8 @@ def _discard_store(binary, plan, user, watchdog):
         raise RuntimeError("could not discard the watchdog's retained descriptors")
 
 
-def _exercise(binary, config, plan, payload, user, watchdog, app, *, lose_store):
-    _start_watchdog(binary, plan, user, watchdog)
+def _exercise(binary, config, plan, payload, user, watchdog, app, *, descriptor_loss):
+    _start_watchdog(binary, plan, user, watchdog, drop_payload=descriptor_loss == "payload")
     first = _wait("watchdog readiness", lambda: _active_pid(watchdog))
     trigger = config.with_name("replacement")
     os.mkfifo(trigger, 0o644)
@@ -310,9 +348,15 @@ def _exercise(binary, config, plan, payload, user, watchdog, app, *, lose_store)
         shadow_marker.chmod(0o600)
         os.chown(shadow_marker, user.pw_uid, user.pw_gid)
 
-        if lose_store:
-            _discard_store(binary, plan, user, watchdog)
-            _wait("watchdog restart without its store", lambda: replacement(first))
+        if descriptor_loss:
+            if descriptor_loss == "payload":
+                _kill(watchdog, "SIGKILL")
+            else:
+                _discard_store(binary, plan, user, watchdog)
+            _wait("watchdog restart after descriptor loss", lambda: replacement(first))
+            expected_slots = 2 if descriptor_loss == "payload" else 0
+            if _store_count(watchdog) != expected_slots:
+                raise RuntimeError("unexpected descriptor count after restart")
             if running() != owner:
                 raise RuntimeError("descriptor store loss interrupted the live owner")
             _expect_payload(payload_fd, user, VALUE, original)
@@ -350,7 +394,7 @@ def _exercise(binary, config, plan, payload, user, watchdog, app, *, lose_store)
             if shadow_marker.read_bytes() != marker_bytes:
                 raise RuntimeError("watchdog modified the host shadow enrollment")
             print(
-                "descriptor store loss preserved bytes and refused a successor",
+                f"{descriptor_loss} descriptor loss preserved bytes and refused a successor",
                 flush=True,
             )
             return
@@ -431,7 +475,7 @@ def _journal(app, watchdog):
     return journal
 
 
-def _scenario(binary, user, *, lose_store):
+def _scenario(binary, user, *, descriptor_loss=None):
     with tempfile.TemporaryDirectory(prefix="pm-watch-", dir="/run") as directory:
         fixture = Path(directory)
         fixture.chmod(0o755)
@@ -447,7 +491,7 @@ def _scenario(binary, user, *, lose_store):
                 user,
                 watchdog,
                 app,
-                lose_store=lose_store,
+                descriptor_loss=descriptor_loss,
             )
         except Exception:
             print(_journal(app, watchdog), end="", file=sys.stderr)
@@ -471,11 +515,15 @@ def _main(binary):
     user = pwd.getpwnam("nobody")
     if user.pw_uid == 0:
         raise RuntimeError("fixture service must run unprivileged")
-    _scenario(binary, user, lose_store=False)
-    _scenario(binary, user, lose_store=True)
+    _scenario(binary, user)
+    _scenario(binary, user, descriptor_loss="store")
+    _scenario(binary, user, descriptor_loss="payload")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) == 4 and sys.argv[1] == "--drop-payload":
+        _drop_payload(*map(Path, sys.argv[2:]))
+    elif len(sys.argv) == 2:
+        _main(Path(sys.argv[1]))
+    else:
         raise SystemExit(f"Usage: {sys.argv[0]} <postmaster-binary>")
-    _main(Path(sys.argv[1]))

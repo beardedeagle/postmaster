@@ -205,9 +205,17 @@ def _job_pid(target):
 
 
 def _bootout(target):
-    _run(LAUNCHCTL, "bootout", target, check=False)
-    if _run(LAUNCHCTL, "print", target, check=False).returncode == 0:
-        raise RuntimeError(f"{target}: fixture job is still loaded")
+    bootout = _run(LAUNCHCTL, "bootout", target, check=False)
+
+    def unloaded():
+        result = _run(LAUNCHCTL, "print", target, check=False)
+        if result.returncode == 0:
+            return False
+        if result.returncode == 113 and b"Could not find service" in result.stderr:
+            return True
+        raise RuntimeError(f"{target}: cannot inspect fixture job: {result.stderr!r}")
+
+    _until(f"{target}: fixture job is still loaded after bootout {bootout.stderr!r}", unloaded)
 
 
 @contextmanager

@@ -58,6 +58,33 @@ test-nix-systemd:
     package=$(nix build --no-link --print-out-paths .#postmaster)
     sudo -n python3 tests/systemd_credentials.py "$package/bin/postmaster"
 
+# Exercise watchdog recovery under real systemd with the packaged binary.
+test-nix-systemd-watchdog:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    package=$(nix build --no-link --print-out-paths .#postmaster)
+    sudo -n python3 tests/systemd_watchdog.py "$package/bin/postmaster"
+
+# Exercise watchdog recovery in the current macOS user's launchd domain.
+test-launchd-watchdog:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    binary=$(cargo +{{stable_toolchain}} build --locked --release --bin postmaster \
+        --message-format=json-render-diagnostics | python3 -c '
+    import json
+    import sys
+
+    artifacts = map(json.loads, sys.stdin)
+    (binary,) = (
+        artifact["executable"] for artifact in artifacts
+        if artifact["reason"] == "compiler-artifact"
+        and artifact["target"]["name"] == "postmaster"
+        and artifact.get("executable")
+    )
+    print(binary)
+    ')
+    python3 tests/launchd_watchdog.py "$binary"
+
 # =============================================================================
 # Docs
 # =============================================================================
