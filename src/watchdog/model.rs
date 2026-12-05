@@ -21,6 +21,7 @@ pub(super) struct Admission {
     pub revision: u64,
 }
 
+/// Determines whether a generation can publish, run, or be cleaned up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub(super) enum Phase {
@@ -31,6 +32,7 @@ pub(super) enum Phase {
     ReapAborted,
 }
 
+/// Identities that bind one admitted launch to its storage and monitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Launch {
     pub admission: Admission,
@@ -41,6 +43,7 @@ pub(super) struct Launch {
     pub storage: StorageId,
 }
 
+/// Persisted enrollment state, including the last launch for replay detection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Record {
     pub epoch: Nonce,
@@ -50,6 +53,7 @@ pub(super) struct Record {
     pub launch: Option<Launch>,
 }
 
+/// Why an ownership transition was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
     Stale,
@@ -60,6 +64,7 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
+    /// Return a fixed diagnostic for the rejected transition.
     pub fn message(self) -> &'static str {
         match self {
             Self::Stale => "stale watchdog request",
@@ -72,6 +77,7 @@ impl Refusal {
 }
 
 impl Record {
+    /// Start an idle enrollment bound to the trusted plan and this boot.
     pub fn new(epoch: Nonce, binding: [u8; 32]) -> Self {
         Self {
             epoch,
@@ -82,6 +88,7 @@ impl Record {
         }
     }
 
+    /// Return the launch that still owns the directory, including during cleanup.
     pub fn active(self) -> Option<Launch> {
         if self.phase == Phase::Idle {
             return None;
@@ -116,6 +123,11 @@ impl Record {
         Ok(Some(launch))
     }
 
+    /// Admit a new generation or recognize a retry of the active attempt.
+    ///
+    /// # Errors
+    /// Refuses stale or conflicting attempts, an occupied directory, or an
+    /// exhausted record revision.
     pub fn begin(
         self,
         admission: Admission,
@@ -150,6 +162,11 @@ impl Record {
         Ok(record)
     }
 
+    /// Arm the admitted launch once its monitor identity has been verified.
+    ///
+    /// # Errors
+    /// Refuses closed or conflicting launches and transitions when the record
+    /// cannot advance.
     pub fn ready(
         self,
         admission: Admission,
@@ -173,6 +190,11 @@ impl Record {
         }
     }
 
+    /// Allow cleanup after the admitted launcher has decided it will never exec.
+    ///
+    /// # Errors
+    /// Refuses stale or conflicting requests and transitions when the record
+    /// cannot advance.
     pub fn abort(
         self,
         admission: Admission,
@@ -205,6 +227,11 @@ impl Record {
         Ok(launch)
     }
 
+    /// Allow cleanup after the caller proves exit of this owner incarnation.
+    /// Exit observations for older generations leave the record unchanged.
+    ///
+    /// # Errors
+    /// Fails if the record cannot advance to another revision.
     pub fn owner_exited(self, owner: Identity, generation: u64) -> Result<Self, Refusal> {
         if self
             .active()
@@ -216,6 +243,10 @@ impl Record {
         Ok(self)
     }
 
+    /// Allow the next admission after the caller has reconciled the payload.
+    ///
+    /// # Errors
+    /// Refuses retirement outside cleanup or when no further revision is available.
     pub fn retire(self) -> Result<Self, Refusal> {
         if !matches!(self.phase, Phase::ReapDead | Phase::ReapAborted) {
             return Err(Refusal::Conflict);

@@ -74,6 +74,10 @@ impl Control {
         Ok((control, singleton))
     }
 
+    /// Adopt the watchdog's descriptors only if the gate is still the trusted named inode.
+    ///
+    /// # Errors
+    /// Fails if the control directory or gate custody cannot be verified.
     pub fn adopt(dir: OwnedFd, lock: OwnedFd, uid: u32) -> Result<Self, String> {
         check_control_dir(&dir, uid).map_err(|e| format!("watchdog control directory: {e}"))?;
         let control = Self { dir, lock, uid };
@@ -84,10 +88,15 @@ impl Control {
         Ok(control)
     }
 
+    /// Borrow the control directory and gate in the order used by a grant.
     pub fn capabilities(&self) -> [BorrowedFd<'_>; 2] {
         [self.dir.as_fd(), self.lock.as_fd()]
     }
 
+    /// Bind the enrollment to the exact plan and config, boot, and control inodes.
+    ///
+    /// # Errors
+    /// Fails if either control descriptor cannot be inspected.
     pub fn bind(
         &self,
         trusted_plan: &[u8],
@@ -118,6 +127,10 @@ impl Control {
         Ok(())
     }
 
+    /// Acquire the lifecycle lock and confirm the named gate still matches it.
+    ///
+    /// # Errors
+    /// Returns `AGAIN` on contention and fails closed if gate custody is uncertain.
     pub fn lock(&self) -> Result<Gate<'_>, Errno> {
         match fs::fcntl_lock(&self.lock, FlockOperation::NonBlockingLockExclusive) {
             Err(Errno::ACCESS) => return Err(Errno::AGAIN),
@@ -178,6 +191,7 @@ fn open_singleton(dir: impl AsFd, uid: u32) -> Result<OwnedFd, String> {
     Ok(fd)
 }
 
+/// Holds the lifecycle lock for one publication, cleanup, or state transition.
 pub(super) struct Gate<'control>(&'control Control);
 
 impl Drop for Gate<'_> {
@@ -236,24 +250,45 @@ impl Gate<'_> {
     }
 
     /// Read the current named record each time, rather than retaining a replaced inode.
+    ///
+    /// # Errors
+    /// Fails if the record is absent, unreadable, untrusted, or malformed.
     pub fn read(&self) -> Result<Record, Errno> {
         let bytes = read_fixed::<RECORD_LEN>(&self.0.dir, STATE, self.0.uid)?;
         Record::decode(&bytes).ok_or(Errno::INVAL)
     }
 
+    /// Synchronize the control directory so its current state name is durable.
+    ///
+    /// # Errors
+    /// Fails if the directory cannot be synchronized.
     pub fn sync(&self) -> Result<(), String> {
         fs::fsync(&self.0.dir).map_err(|e| format!("watchdog synchronization: {e}"))
     }
 
+    /// Publish the ownership record atomically. The first publication requires
+    /// the final state name to be unused.
+    ///
+    /// # Errors
+    /// Fails if a previous write cannot be safely discarded or this state
+    /// cannot be published durably.
     pub fn write(&self, record: Record, first: bool) -> Result<(), String> {
         self.discard_uncommitted()?;
         atomic_private(&self.0.dir, STATE, &record.encode(), first)
     }
 
+    /// Remove a trusted temporary from an interrupted state publication.
+    ///
+    /// # Errors
+    /// Fails if the temporary cannot be verified or removed.
     pub fn discard_uncommitted(&self) -> Result<(), String> {
         discard_uncommitted(&self.0.dir, self.0.uid)
     }
 
+    /// Verify the pinned storage identity and the enrollment marker together.
+    ///
+    /// # Errors
+    /// Fails if either identity cannot be read or does not match the enrollment.
     pub fn verify_payload(
         &self,
         fd: impl AsFd,
@@ -268,6 +303,10 @@ impl Gate<'_> {
         Ok(())
     }
 
+    /// Mark fresh storage or confirm an existing enrollment before publication.
+    ///
+    /// # Errors
+    /// Refuses unexpected contents or a marker that cannot be made durable.
     pub fn enroll_payload(
         &self,
         fd: impl AsFd,
@@ -291,6 +330,10 @@ impl Gate<'_> {
         atomic_private(fd, ENROLLED, &marker(record), true)
     }
 
+    /// Verify that only enrollment and cleanup infrastructure remain.
+    ///
+    /// # Errors
+    /// Fails on invalid sentinel custody, unreadable entries, or remaining payloads.
     pub fn require_clean(&self, fd: impl AsFd) -> Result<(), String> {
         let fd = fd.as_fd();
         check_file(fd, OsStr::new(MANAGED_SENTINEL))?;
@@ -304,6 +347,11 @@ impl Gate<'_> {
         Ok(())
     }
 
+    /// Remove a finished launch's payload after checking storage and every candidate.
+    /// The caller must establish that the launch has exited or aborted.
+    ///
+    /// # Errors
+    /// Fails on uncertain custody, unexpected contents, or incomplete removal.
     pub fn reconcile(
         &self,
         fd: impl AsFd,
@@ -349,6 +397,9 @@ impl Gate<'_> {
     }
 
     /// Unlink known entries after verifying custody, without allocating after fork.
+    ///
+    /// # Errors
+    /// Fails on untrusted file metadata or an unsuccessful unlink.
     pub fn cleanup_names(&self, fd: impl AsFd, names: &[String]) -> Result<(), Errno> {
         let fd = fd.as_fd();
         for name in names {

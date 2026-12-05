@@ -1,8 +1,8 @@
 //! Sibling launch monitor — a per-service fork-child that forwards stop
 //! signals and attempts plaintext cleanup when it observes service exit.
-//! Unlink failures are logged. If the monitor exits or is killed first,
-//! any remaining cleanup depends on integration hooks, storage teardown,
-//! or pruning on a subsequent launch.
+//! Unlink failures are logged. If the monitor exits first, the watchdog
+//! reconciles enrolled storage. Standalone launches rely on integration
+//! hooks, storage teardown, or pruning on a subsequent launch.
 //!
 //! The launcher forks the monitor after validation, plaintext writes, and
 //! zeroization of the key ring and resolved values, immediately before `execvp`.
@@ -49,10 +49,13 @@
 //! `free()` in the child) — sound only because no other thread exists to
 //! hold a malloc lock; under `cargo test` (multithreaded) test children
 //! fork with an empty `extra`, so no child ever frees there. Otherwise:
-//! no allocation, no stdio locks — only signal mask/wait ops,
+//! no allocation or stdio locks. Supervision uses signal mask/wait ops,
 //! `pidfd_open`/`poll`/`kevent`, `getppid`, `kill`/`pidfd_send_signal`, `unlinkat`,
 //! `nanosleep`, raw `write(2)` for diagnostics, and `_exit`/`exit_group`.
-//! All inputs (`names`, the dir fd) are allocated pre-fork and moved in.
+//! Managed cleanup also takes the inherited lifecycle lock, reads the fixed
+//! ownership record, and verifies the pinned storage and entries with
+//! descriptor-relative calls before unlinking. The launcher prepares the
+//! names and opens the descriptors before forking.
 //! Exit never runs destructors, atexit handlers, or stdio flushes
 //! (inherited buffers must not flush twice).
 

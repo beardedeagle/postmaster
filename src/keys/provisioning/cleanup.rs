@@ -12,7 +12,7 @@ use crate::server::log;
 /// configured in the exec config. Intended for `ExecStopPost` in systemd
 /// or equivalent lifecycle hooks. Removes regular files without decrypting.
 /// An enrolled directory is reconciled through its watchdog, which verifies
-/// that the launch no longer owns the files before deleting them.
+/// the recorded storage and that the launch exited or aborted before deleting files.
 ///
 /// For legacy projections, bulk removal is guarded by the
 /// `.postmaster-managed` sentinel: a non-empty directory lacking it is

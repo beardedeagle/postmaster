@@ -106,7 +106,8 @@ impl Watch {
         stream: &std::os::unix::net::UnixStream,
     ) -> Result<Self, String> {
         let watch = Self {
-            fd: os::peer_pidfd(stream)?,
+            fd: os::peer_pidfd(stream)
+                .map_err(|e| format!("read watchdog socket peer pidfd: {e}"))?,
         };
         if os::retained_pid(watch.as_fd())? != raw_pid(identity.pid)?
             || Identity::read(identity.pid)? != Some(identity)
@@ -294,10 +295,14 @@ mod os {
             .ok_or_else(|| "retained descriptor is not a pidfd".into())
     }
 
-    pub(super) fn peer_pidfd(stream: &UnixStream) -> Result<OwnedFd, String> {
+    /// Return a close-on-exec pidfd for the kernel-authenticated socket peer.
+    ///
+    /// # Errors
+    /// Returns `NOPROTOOPT` on kernels without peer pidfds. Other errors
+    /// indicate descriptor retrieval, validation, or configuration failed.
+    pub(super) fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
         let mut raw: libc::c_int = -1;
-        let size = libc::socklen_t::try_from(size_of_val(&raw))
-            .map_err(|_| "invalid watchdog peer pidfd size")?;
+        let size = libc::socklen_t::try_from(size_of_val(&raw)).map_err(|_| Errno::OVERFLOW)?;
         let mut len = size;
         // SAFETY: stream is a live Unix socket, raw is writable for size bytes,
         // and len points to a valid socklen_t initialized to that size.
@@ -311,21 +316,17 @@ mod os {
             )
         };
         if result != 0 {
-            return Err(format!(
-                "read watchdog socket peer pidfd: {}",
-                std::io::Error::last_os_error()
-            ));
+            return Err(Errno::from_io_error(&std::io::Error::last_os_error()).unwrap_or(Errno::IO));
         }
         if raw < 0 {
-            return Err("kernel returned an invalid watchdog peer pidfd".into());
+            return Err(Errno::INVAL);
         }
         // SAFETY: SO_PEERPIDFD returned a fresh owned fd on success.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         if len != size {
-            return Err("kernel returned an unexpected watchdog peer pidfd size".into());
+            return Err(Errno::INVAL);
         }
-        fcntl_setfd(&fd, FdFlags::CLOEXEC)
-            .map_err(|e| format!("watchdog peer pidfd CLOEXEC: {e}"))?;
+        fcntl_setfd(&fd, FdFlags::CLOEXEC)?;
         Ok(fd)
     }
 
@@ -599,6 +600,14 @@ mod tests {
     fn binds_watch_to_the_kernel_socket_peer() {
         let (local, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let identity = Identity::read(std::process::id()).unwrap().unwrap();
+        match super::os::peer_pidfd(&local) {
+            // Native watchdog admission requires the real kernel option.
+            Err(rustix::io::Errno::NOPROTOOPT) => {
+                assert!(Watch::from_peer(identity, &local).is_err());
+                return;
+            }
+            result => drop(result.unwrap()),
+        }
         assert!(!Watch::from_peer(identity, &local).unwrap().dead().unwrap());
         let wrong = Identity {
             start: identity.start ^ 1,

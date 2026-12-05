@@ -287,17 +287,8 @@ impl Manager {
     }
 
     fn barrier(&self) -> Result<(), String> {
-        let mut fds = [-1; 2];
-        // SAFETY: pipe2 writes two fds to the live, correctly sized array on success.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return Err(format!(
-                "create systemd barrier pipe: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: both fds were freshly created by the successful pipe2 call above.
         let (read_end, write_end) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+            std::io::pipe().map_err(|e| format!("create systemd barrier pipe: {e}"))?;
         self.send("BARRIER=1", Some(write_end.as_fd()))?;
         drop(write_end);
         let deadline = Instant::now() + IO_LIMIT;

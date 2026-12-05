@@ -78,7 +78,7 @@ fn exec_check_limits_watchdog_to_local_projection() {
     let dir = tmpdir("watchdog-config");
     let config = dir.join("exec.json");
     let socket = "/run/postmaster/watchdog.sock";
-    for (value, allowed) in [
+    for (mut value, allowed) in [
         (
             serde_json::json!({
                 "mode": "files", "keys": [{"file": "keys"}], "env_files": [".env"],
@@ -108,6 +108,9 @@ fn exec_check_limits_watchdog_to_local_projection() {
             false,
         ),
     ] {
+        if allowed && cfg!(target_os = "macos") {
+            value["verify_ramdisk"] = serde_json::json!("/run");
+        }
         std::fs::write(&config, value.to_string()).unwrap();
         let out = run_check(&config);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -116,6 +119,46 @@ fn exec_check_limits_watchdog_to_local_projection() {
             assert!(stderr.contains("does not use watchdog_socket"), "{stderr}");
         }
     }
+}
+
+#[test]
+fn exec_check_validates_watchdog_storage_paths_without_opening_them() {
+    let dir = tmpdir("watchdog-storage");
+    let config = dir.join("exec.json");
+    let mut value = serde_json::json!({
+        "mode": "credentials", "credential_keys": ["DB"],
+        "sockets": {"DB": {"path": dir.join("input.sock"), "protocol": "raw", "server_uid": 0}},
+        "watchdog_socket": dir.join("watchdog.sock"),
+        "secrets_dir": dir.join("ram/secrets")
+    });
+    let mut cases = vec![("secrets_dir", serde_json::json!("relative"), "secrets_dir")];
+    if cfg!(target_os = "macos") {
+        value["verify_ramdisk"] = serde_json::json!(dir.join("ram"));
+        cases.extend([
+            ("verify_ramdisk", serde_json::Value::Null, "verify_ramdisk"),
+            (
+                "verify_ramdisk",
+                serde_json::json!("relative"),
+                "verify_ramdisk",
+            ),
+        ]);
+    }
+    for (field, invalid, expected) in cases {
+        let mut invalid_config = value.clone();
+        invalid_config[field] = invalid;
+        std::fs::write(&config, invalid_config.to_string()).unwrap();
+        let out = run_check(&config);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "accepted {invalid_config}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    std::fs::write(&config, value.to_string()).unwrap();
+    let out = run_check(&config);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

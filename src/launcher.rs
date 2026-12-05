@@ -490,8 +490,8 @@ fn materialize_credentials(
 /// Decrypt configured secret inputs, inject them into the child
 /// context, and `execvp` the target binary. The process image is
 /// replaced — this function never returns on success.
-/// An enrolled projection must acquire publication authority and register
-/// its monitor before launching the application.
+/// With a watchdog, the launcher registers the directory before resolving
+/// secrets and arms the monitor before exec.
 ///
 /// # Errors
 ///
@@ -601,9 +601,7 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
     // production fork parent is single-threaded at fork, so no malloc
     // lock can be held by another thread; under `cargo test`
     // (multithreaded) test children fork with no `extra` to scrub.
-    // rustix deliberately has no fork wrapper; on Linux this is the one
-    // libc FFI call on the exec path, flagged in
-    // docs/src/unsafe-code/monitor.md.
+    // rustix deliberately has no fork wrapper.
     match unsafe { libc::fork() } {
         -1 => {
             // No monitor means no stop semantics and no cleanup on

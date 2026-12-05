@@ -18,6 +18,8 @@ use super::store::{Control, Gate};
 use super::{Reply, Request, wire};
 #[cfg(target_os = "macos")]
 use crate::exec_config::ExecConfig;
+#[cfg(target_os = "macos")]
+use crate::ramdisk::WatchdogProbe;
 use crate::server::log;
 
 #[cfg(target_os = "linux")]
@@ -50,6 +52,8 @@ struct Daemon {
     #[cfg(target_os = "macos")]
     config: ExecConfig,
     #[cfg(target_os = "macos")]
+    ramdisk_probe: WatchdogProbe,
+    #[cfg(target_os = "macos")]
     next_payload_retry: Instant,
     #[cfg(target_os = "linux")]
     manager: Manager,
@@ -75,7 +79,7 @@ impl Capabilities {
     }
 }
 
-/// Run one independent watchdog for the trusted, explicitly enrolled service.
+/// Run the watchdog for the service enrolled in the plan.
 ///
 /// # Errors
 ///
@@ -106,17 +110,6 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
         .secrets_dir
         .as_deref()
         .ok_or("watchdog plan requires a secrets directory")?;
-    if !payload_path.is_absolute() {
-        return Err("watchdog requires an absolute secrets_dir".into());
-    }
-    #[cfg(target_os = "macos")]
-    if !config
-        .verify_ramdisk
-        .as_deref()
-        .is_some_and(Path::is_absolute)
-    {
-        return Err("watchdog requires an absolute verify_ramdisk path on macOS".into());
-    }
     let socket_path = socket_path.to_path_buf();
     let control_path = crate::secret_files::validate_directory_path(&plan.control_dir)?;
     let socket_parent = socket_path
@@ -143,6 +136,8 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
         control,
         #[cfg(target_os = "macos")]
         config,
+        #[cfg(target_os = "macos")]
+        ramdisk_probe: WatchdogProbe::default(),
         #[cfg(target_os = "macos")]
         next_payload_retry: Instant::now(),
         #[cfg(target_os = "linux")]
@@ -305,7 +300,7 @@ impl Daemon {
         if Instant::now() < self.next_payload_retry {
             return Err(PAYLOAD_UNAVAILABLE.into());
         }
-        let payload = reopen_payload(&self.config);
+        let payload = reopen_payload(&self.config, &mut self.ramdisk_probe);
         // Socket requests can wake reconciliation before the poll timeout.
         self.next_payload_retry = Instant::now() + Duration::from_secs(1);
         payload.map_err(|_| PAYLOAD_UNAVAILABLE.into())
@@ -327,6 +322,8 @@ impl Daemon {
                     true
                 }
             };
+            #[cfg(target_os = "macos")]
+            let retry = !self.ramdisk_probe.reap()? || retry;
             let watches = self.capabilities.as_ref().map_or([None; 2], |caps| {
                 [caps.owner.as_ref(), caps.monitor.as_ref()]
             });
@@ -430,7 +427,7 @@ impl Daemon {
         };
         #[cfg(target_os = "macos")]
         if matches!(request, Request::Begin { .. })
-            && storage_id(reopen_payload(&self.config)?.as_fd())
+            && storage_id(reopen_payload(&self.config, &mut self.ramdisk_probe)?.as_fd())
                 .map_err(|e| format!("watchdog RAM disk: {e}"))?
                 != id
         {
@@ -749,7 +746,7 @@ fn wait_for_activity(
 }
 
 #[cfg(target_os = "macos")]
-fn reopen_payload(config: &ExecConfig) -> Result<OwnedFd, String> {
+fn reopen_payload(config: &ExecConfig, probe: &mut WatchdogProbe) -> Result<OwnedFd, String> {
     let mount = config
         .verify_ramdisk
         .as_deref()
@@ -758,7 +755,7 @@ fn reopen_payload(config: &ExecConfig) -> Result<OwnedFd, String> {
         .secrets_dir
         .as_deref()
         .ok_or("watchdog requires a secrets directory")?;
-    let fd = crate::ramdisk::open_verified_ramdisk_dir(mount, path)?;
+    let fd = probe.open(mount, path)?;
     crate::secret_files::validate_projection(&fd, path)?;
     Ok(fd)
 }

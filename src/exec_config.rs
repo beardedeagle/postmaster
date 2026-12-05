@@ -58,6 +58,8 @@ pub struct ExecConfig {
     #[serde(default)]
     pub verify_ramdisk: Option<PathBuf>,
     /// Absolute watchdog socket for managed files or local credential projection.
+    /// Enrollment requires an absolute output directory and, on macOS, an
+    /// absolute RAM mount path.
     #[serde(default)]
     pub watchdog_socket: Option<PathBuf>,
 }
@@ -120,6 +122,17 @@ impl ExecConfig {
         validate_mode_required_fields(self)?;
         if let Some(path) = &self.watchdog_socket {
             validate_watchdog_socket(path)?;
+            if !self.secrets_dir.as_deref().is_some_and(Path::is_absolute) {
+                return Err("watchdog requires an absolute secrets_dir".into());
+            }
+            #[cfg(target_os = "macos")]
+            if !self
+                .verify_ramdisk
+                .as_deref()
+                .is_some_and(Path::is_absolute)
+            {
+                return Err("watchdog requires an absolute verify_ramdisk path on macOS".into());
+            }
         }
         Ok(())
     }
