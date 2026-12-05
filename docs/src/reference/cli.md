@@ -229,7 +229,8 @@ process descriptors across watchdog restarts.
 On macOS, omit `systemd_unit` and `user_manager`. Set `verify_ramdisk`
 to the absolute RAM-backed HFS mount and use a service-owned directory
 on that mount with ownership enforced. The watchdog reopens the verified
-directory on restart. A different volume at the same path is refused.
+directory on restart and retries if it is temporarily inaccessible. A
+different volume at the same path is refused.
 
 Before enrolling, stop the application and its existing monitors, finish
 any legacy cleanup, and provide a fresh dedicated secrets directory.

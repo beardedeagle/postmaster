@@ -25,6 +25,8 @@ use super::systemd::{Kind, Manager, Slot};
 
 const RETRY: Duration = Duration::from_millis(25);
 const PLAN_CAP: u64 = 16 * 1024;
+#[cfg(target_os = "macos")]
+const PAYLOAD_UNAVAILABLE: &str = "cannot restore the enrolled RAM-backed directory";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +49,8 @@ struct Daemon {
     control: Control,
     #[cfg(target_os = "macos")]
     config: ExecConfig,
+    #[cfg(target_os = "macos")]
+    next_payload_retry: Instant,
     #[cfg(target_os = "linux")]
     manager: Manager,
     #[cfg(target_os = "linux")]
@@ -128,7 +132,10 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
     let binding = control
         .bind(&plan_bytes, &digest, &super::platform::boot_id()?)
         .map_err(|e| format!("watchdog enrollment identity: {e}"))?;
+    #[cfg(target_os = "linux")]
     let initial = open_record(&control, binding)?;
+    #[cfg(target_os = "macos")]
+    open_record(&control, binding)?;
     let mut daemon = Daemon {
         uid,
         digest,
@@ -136,17 +143,16 @@ pub(crate) fn run(path: &Path) -> Result<(), String> {
         control,
         #[cfg(target_os = "macos")]
         config,
+        #[cfg(target_os = "macos")]
+        next_payload_retry: Instant::now(),
         #[cfg(target_os = "linux")]
         manager,
         #[cfg(target_os = "linux")]
         retiring: None,
         capabilities: None,
     };
-    daemon.restore(
-        initial,
-        #[cfg(target_os = "linux")]
-        inherited,
-    )?;
+    #[cfg(target_os = "linux")]
+    daemon.restore(initial, inherited)?;
     let listener = bind(&socket_path, uid)?;
     #[cfg(target_os = "linux")]
     daemon.manager.ready()?;
@@ -295,23 +301,14 @@ impl Daemon {
     }
 
     #[cfg(target_os = "macos")]
-    fn restore(&mut self, record: Record) -> Result<(), String> {
-        if let Some(launch) = record.active() {
-            match reopen_payload(&self.config) {
-                Ok(payload) if storage_id(payload.as_fd()).ok() == Some(launch.storage) => {
-                    let owner = Watch::open(launch.owner)?;
-                    let monitor = launch.monitor.map(Watch::open).transpose()?.flatten();
-                    self.capabilities = Some(Capabilities {
-                        launch,
-                        payload,
-                        owner,
-                        monitor,
-                    });
-                }
-                _ => log("watchdog: cannot restore the enrolled RAM-backed directory"),
-            }
+    fn reopen_registered_payload(&mut self) -> Result<OwnedFd, String> {
+        if Instant::now() < self.next_payload_retry {
+            return Err(PAYLOAD_UNAVAILABLE.into());
         }
-        Ok(())
+        let payload = reopen_payload(&self.config);
+        // Socket requests can wake reconciliation before the poll timeout.
+        self.next_payload_retry = Instant::now() + Duration::from_secs(1);
+        payload.map_err(|_| PAYLOAD_UNAVAILABLE.into())
     }
 
     fn serve(&mut self, listener: &UnixListener) -> Result<(), String> {
@@ -636,6 +633,31 @@ impl Daemon {
                 self.drop_capabilities()?;
             }
             return Ok(());
+        };
+        #[cfg(target_os = "macos")]
+        let gate = if self.capabilities.is_none() {
+            drop(gate);
+            let payload = self.reopen_registered_payload()?;
+            let owner = Watch::open(launch.owner)?;
+            let monitor = launch.monitor.map(Watch::open).transpose()?.flatten();
+
+            let gate = lock(&self.control)?.ok_or("lifecycle gate is busy")?;
+            if current(&gate, self.binding)? != record {
+                return Err(
+                    "watchdog state changed while reopening the RAM-backed directory".into(),
+                );
+            }
+            gate.verify_payload(&payload, record, launch.storage)
+                .map_err(|_| PAYLOAD_UNAVAILABLE)?;
+            self.capabilities = Some(Capabilities {
+                launch,
+                payload,
+                owner,
+                monitor,
+            });
+            gate
+        } else {
+            gate
         };
         let caps = self
             .capabilities

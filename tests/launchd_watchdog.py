@@ -446,6 +446,27 @@ def _wait_cleanup(stderr, payload, *, after=0):
     )
 
 
+def _recover_original_directory(payload, restart):
+    directory = payload.parent
+    mode = stat.S_IMODE(directory.stat().st_mode)
+    try:
+        directory.chmod(0)
+        with restart as (target, stderr):
+            watchdog = _watchdog_ready(target, stderr)
+            _until(
+                "watchdog did not report the inaccessible RAM directory",
+                lambda: _log_count(
+                    stderr, "cannot restore the enrolled RAM-backed directory"
+                ),
+            )
+            directory.chmod(mode)
+            _wait_cleanup(stderr, payload)
+            if _job_pid(target) != watchdog[0] or not _alive(watchdog):
+                raise RuntimeError("watchdog restarted before finishing cleanup")
+    finally:
+        directory.chmod(mode)
+
+
 def _replacement(case, mount, original, payload, restart):
     directory = payload.parent
     markers = {
@@ -659,6 +680,8 @@ def _scenario(case, binary, mount, disk):
             restart = _job(case, "restart", command)
             if case.name == "swap":
                 _replacement(case, mount, disk, payload, restart)
+            elif case.name == "reopen":
+                _recover_original_directory(payload, restart)
             else:
                 with restart as (target, restart_log):
                     _watchdog_ready(target, restart_log)
@@ -686,7 +709,7 @@ def _main(binary):
     mount.mkdir()
     try:
         shutil.copyfile(__file__, root / "probe.py")
-        for name in ("live", "offline", "swap", "late", "credentials"):
+        for name in ("live", "offline", "reopen", "swap", "late", "credentials"):
             case = root / name
             case.mkdir()
             with _ram_disk(f"Pm{name}{root.name[-8:]}") as disk:
