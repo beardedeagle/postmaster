@@ -78,7 +78,15 @@ fn fork_monitor(
             // Never returns (`-> !`), so the guard is never dropped
             // and the mask stays blocked for the monitor's life
             // (run_inner re-asserts it regardless).
-            run_inner(service_pid, dir_fd, names, grace, poll_interval, false);
+            run_inner(
+                service_pid,
+                dir_fd,
+                names,
+                grace,
+                poll_interval,
+                false,
+                None,
+            );
         }
         child => {
             guard.restore_mask();

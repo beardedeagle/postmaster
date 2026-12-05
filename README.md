@@ -56,6 +56,7 @@ $ postmaster exec --config <exec.json> --check
 $ postmaster exec --config <exec.json> [--verify-keys] -- <command> [args…]
 $ postmaster setup --config <exec.json> [--recheck] [--unattended] [--force] [--keys-dir <path>]
 $ postmaster cleanup --config <exec.json>
+$ postmaster watchdog --config <watchdog.json>
 $ postmaster --version
 $ postmaster --help
 ```
@@ -67,6 +68,8 @@ $ postmaster --help
   keychain (macOS), validate environment. Idempotent.
 - `setup --recheck` — verify key source accessibility without decrypting
 - `cleanup` — remove plaintext secret files after child exits
+- `watchdog` — clean up projected files after an enrolled service exits,
+  even if its monitor exits first. See [watchdog setup](docs/src/reference/cli.md#watchdog).
 
 ## Injection modes
 

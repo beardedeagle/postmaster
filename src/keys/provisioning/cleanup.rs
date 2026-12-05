@@ -11,7 +11,10 @@ use crate::server::log;
 /// `postmaster cleanup`: remove all secret files from the secrets_dir
 /// configured in the exec config. Intended for `ExecStopPost` in systemd
 /// or equivalent lifecycle hooks. Removes regular files without decrypting.
-/// Bulk removal is guarded by the
+/// An enrolled directory is reconciled through its watchdog, which verifies
+/// the recorded storage and that the launch exited or aborted before deleting files.
+///
+/// For legacy projections, bulk removal is guarded by the
 /// `.postmaster-managed` sentinel: a non-empty directory lacking it is
 /// refused (postmaster only bulk-deletes directories it manages). The
 /// sentinel is removed last, and only when every managed regular file
@@ -19,8 +22,17 @@ use crate::server::log;
 /// is retained and the command fails, so a retry is not refused as
 /// unmanaged while plaintext files survive. Safe to run even if the
 /// directory is empty or does not exist.
+///
+/// # Errors
+///
+/// Fails if the configuration is invalid, custody cannot be verified, or the
+/// requested cleanup cannot complete.
 pub fn cleanup(config_path: &Path) -> Result<(), String> {
-    let cfg = crate::launcher::parse_exec_config(config_path)?;
+    let (cfg, digest) = crate::launcher::read_exec_config(config_path)?;
+    if let Some(socket) = &cfg.watchdog_socket {
+        cfg.validate_shape()?;
+        return crate::watchdog::request_cleanup(socket, digest);
+    }
     let dir = cfg
         .secrets_dir
         .as_deref()
@@ -47,6 +59,7 @@ pub fn cleanup(config_path: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("{}: cleanup: {e}", dir.display())),
     };
     validate_projection(&dir_fd, dir)?;
+    crate::watchdog::require_legacy(&dir_fd)?;
     let names = read_dir_names(&dir_fd).map_err(|e| format!("{}: cleanup: {e}", dir.display()))?;
     if names.is_empty() {
         log(&format!(

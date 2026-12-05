@@ -292,12 +292,18 @@ fn publish_file(
 /// Write a fresh 0600 file beneath the pinned directory and return its consumer path.
 /// Refuse filename aliases and foreign, linked or special entries. Refresh exact-name
 /// regular owner-held files atomically.
+///
+/// # Errors
+///
+/// Fails for an enrolled directory, an invalid key, untrusted custody, or
+/// an unsuccessful write or publication.
 pub fn write_secret_file(
     dir_fd: impl AsFd,
     dir: &Path,
     key: &str,
     value: &[u8],
 ) -> Result<PathBuf, String> {
+    crate::watchdog::require_legacy(&dir_fd)?;
     SecretFileWriter::new(&dir_fd, dir).write(key, value)
 }
 
@@ -434,6 +440,10 @@ pub(crate) fn cleanup_failed_launch(dir_fd: impl AsFd, dir: &Path, written: &[St
 /// not fail if a file cannot be removed, since the primary invariant —
 /// plaintext is transient — is best served by cleaning what we can rather
 /// than aborting the launch over an unrelated stale file.
+///
+/// # Errors
+///
+/// Fails if custody cannot be verified or the directory requires its watchdog.
 pub fn prune_stale(dir: &Path, keep_keys: &[String]) -> Result<(), String> {
     // Pin the directory by fd: O_DIRECTORY|O_NOFOLLOW rejects a symlinked or
     // non-directory secrets dir at open, and the sentinel check, the per-entry stat,
@@ -462,6 +472,7 @@ pub(crate) fn prune_stale_at(
     keep_keys: &[String],
 ) -> Result<(), String> {
     let dir_fd = dir_fd.as_fd();
+    crate::watchdog::require_legacy(dir_fd)?;
     let keep: std::collections::HashSet<&str> = keep_keys.iter().map(String::as_str).collect();
     let names = read_dir_names(dir_fd).map_err(|e| format!("{}: prune: {e}", dir.display()))?;
     // An empty directory is trivially safe (first launch).

@@ -4,12 +4,17 @@
 //! owned by the service user. The final component cannot be a symlink.
 //!
 //! The launcher uses this check when `verify_ramdisk` is configured on macOS.
+//! The watchdog bounds helper execution so it can resume reconciliation.
 //! Linux integrations provide and secure their own RAM-backed storage.
 
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::process::Command;
+
+#[cfg(target_os = "macos")]
+pub(crate) use watchdog_probe::WatchdogProbe;
 
 /// Pure parser for /sbin/mount output: is `mp` mounted as HFS?
 fn mount_lists_hfs(mount_out: &str, mp: &Path) -> bool {
@@ -97,22 +102,38 @@ pub fn verify_ramdisk(mount_point: &Path, secrets_dir: &Path) -> Result<(), Stri
 }
 
 /// Verify the RAM backing and return the pinned directory for plaintext I/O.
+///
+/// # Errors
+/// Fails if the system tools cannot establish RAM backing or the directory
+/// cannot be opened and verified as service-owned on that device.
 pub(crate) fn open_verified_ramdisk_dir(
     mount_point: &Path,
     secrets_dir: &Path,
+) -> Result<OwnedFd, String> {
+    open_verified_with(mount_point, secrets_dir, |program, args| {
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!("exited with {}", output.status));
+        }
+        Ok(output.stdout)
+    })
+}
+
+fn open_verified_with(
+    mount_point: &Path,
+    secrets_dir: &Path,
+    mut output: impl FnMut(&str, &[&str]) -> Result<Vec<u8>, String>,
 ) -> Result<OwnedFd, String> {
     // Trust boundary: a compromised /sbin/mount or hdiutil could report persistent disk
     // as the RAM-backed postmaster ramdisk and let plaintext land on persistent
     // storage. Verify both helpers before invoking.
     crate::keys::verify_external_binary(Path::new("/sbin/mount"))?;
     crate::keys::verify_external_binary(Path::new("/usr/bin/hdiutil"))?;
-    let out = std::process::Command::new("/sbin/mount")
-        .output()
-        .map_err(|e| format!("/sbin/mount: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("/sbin/mount: exited with {}", out.status));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let out = output("/sbin/mount", &[]).map_err(|e| format!("/sbin/mount: {e}"))?;
+    let text = String::from_utf8_lossy(&out);
     if !mount_lists_hfs(&text, mount_point) {
         return Err(format!(
             "{}: not the postmaster ramdisk; refusing to write plaintext to persistent disk",
@@ -128,14 +149,9 @@ pub(crate) fn open_verified_ramdisk_dir(
             mount_point.display()
         )
     })?;
-    let hdiutil_out = std::process::Command::new("/usr/bin/hdiutil")
-        .arg("info")
-        .output()
-        .map_err(|e| format!("hdiutil info: {e}"))?;
-    if !hdiutil_out.status.success() {
-        return Err(format!("hdiutil info: exited with {}", hdiutil_out.status));
-    }
-    let hdiutil_text = String::from_utf8_lossy(&hdiutil_out.stdout);
+    let hdiutil_out =
+        output("/usr/bin/hdiutil", &["info"]).map_err(|e| format!("hdiutil info: {e}"))?;
+    let hdiutil_text = String::from_utf8_lossy(&hdiutil_out);
     if !device_is_ram_backed(&device, &hdiutil_text) {
         return Err(format!(
             "{}: mount device {device} is not RAM-backed (image-path does not start with ram://); refusing to write plaintext to a file-backed disk image",
@@ -192,6 +208,193 @@ fn open_verified_dir(
         ));
     }
     Ok(dir.into())
+}
+
+#[cfg(target_os = "macos")]
+mod watchdog_probe {
+    use std::io::{ErrorKind, Read as _};
+    use std::os::fd::OwnedFd;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::io::Errno;
+
+    use super::open_verified_with;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const PROBE_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+    /// Verify RAM storage with bounded helper output and execution time.
+    #[derive(Debug, Default)]
+    pub(crate) struct WatchdogProbe {
+        pending: Option<Child>,
+    }
+
+    impl WatchdogProbe {
+        /// Verify RAM backing under one helper deadline and return a pinned directory.
+        ///
+        /// # Errors
+        /// Fails if a prior helper is still exiting, a helper fails or exceeds a limit,
+        /// or the directory cannot be verified.
+        pub(crate) fn open(
+            &mut self,
+            mount_point: &Path,
+            secrets_dir: &Path,
+        ) -> Result<OwnedFd, String> {
+            let deadline = Instant::now() + PROBE_TIMEOUT;
+            open_verified_with(mount_point, secrets_dir, |program, args| {
+                self.capture(program, args, deadline)
+            })
+        }
+
+        /// Return true when no helper remains, reaping an exited helper first.
+        ///
+        /// # Errors
+        /// Returns an error if the helper's exit status cannot be checked.
+        pub(crate) fn reap(&mut self) -> Result<bool, String> {
+            if let Some(child) = self.pending.as_mut()
+                && child
+                    .try_wait()
+                    .map_err(|e| format!("reap RAM disk helper: {e}"))?
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            self.pending = None;
+            Ok(true)
+        }
+
+        fn capture(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            deadline: Instant,
+        ) -> Result<Vec<u8>, String> {
+            if !self.reap()? {
+                return Err("previous RAM disk helper is still exiting".into());
+            }
+            remaining(deadline)?;
+            let mut child = Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("start helper: {e}"))?;
+            match bounded_output(&mut child, deadline) {
+                Ok(bytes) => Ok(bytes),
+                Err(error) => {
+                    let killed = child.kill();
+                    // A process waiting in the kernel may take time to exit after SIGKILL.
+                    self.pending = Some(child);
+                    match killed {
+                        Ok(()) => Err(error),
+                        Err(e) => Err(format!("{error}; stop helper: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    fn remaining(deadline: Instant) -> Result<Duration, String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("RAM disk helper timed out".into());
+        }
+        Ok(remaining)
+    }
+
+    fn bounded_output(child: &mut Child, deadline: Instant) -> Result<Vec<u8>, String> {
+        let mut stdout = child.stdout.take().ok_or("helper stdout is missing")?;
+        let flags = fcntl_getfl(&stdout).map_err(|e| format!("inspect helper stdout: {e}"))?;
+        fcntl_setfl(&stdout, flags | OFlags::NONBLOCK)
+            .map_err(|e| format!("set helper stdout nonblocking: {e}"))?;
+
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let timeout = Timespec::try_from(remaining(deadline)?)
+                .map_err(|_| "invalid RAM disk helper timeout")?;
+            let mut interest = [PollFd::new(&stdout, PollFlags::IN)];
+            match poll(&mut interest, Some(&timeout)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Err(e) => return Err(format!("poll helper stdout: {e}")),
+                Ok(_) => {}
+            }
+            match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) if bytes.len() + n <= PROBE_OUTPUT_LIMIT => {
+                    bytes.extend_from_slice(&buffer[..n])
+                }
+                Ok(_) => return Err("RAM disk helper output exceeds its size limit".into()),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(format!("read helper stdout: {e}")),
+            }
+        }
+        loop {
+            let remaining = remaining(deadline)?;
+            match child
+                .try_wait()
+                .map_err(|e| format!("wait for helper: {e}"))?
+            {
+                Some(status) if status.success() => return Ok(bytes),
+                Some(status) => return Err(format!("exited with {status}")),
+                None => std::thread::sleep(remaining.min(Duration::from_millis(5))),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    mod tests {
+        use super::*;
+
+        fn reap_stopped_helper(probe: &mut WatchdogProbe) {
+            let deadline = Instant::now() + PROBE_TIMEOUT;
+            while !probe.reap().unwrap() {
+                assert!(Instant::now() < deadline, "terminated helper did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        #[test]
+        fn watchdog_probe_drains_a_full_pipe_and_caps_output() {
+            let mut probe = WatchdogProbe::default();
+            let capture = |probe: &mut WatchdogProbe, length: usize| {
+                probe.capture(
+                    "/usr/bin/head",
+                    &["-c", &length.to_string(), "/dev/zero"],
+                    Instant::now() + PROBE_TIMEOUT,
+                )
+            };
+            assert_eq!(
+                capture(&mut probe, PROBE_OUTPUT_LIMIT).unwrap().len(),
+                PROBE_OUTPUT_LIMIT
+            );
+            let error = capture(&mut probe, PROBE_OUTPUT_LIMIT + 1).unwrap_err();
+            reap_stopped_helper(&mut probe);
+            assert!(error.contains("output exceeds its size limit"), "{error}");
+        }
+
+        #[test]
+        fn watchdog_probe_times_out_even_if_a_helper_closes_stdout() {
+            for command in ["exec /bin/sleep 5", "exec 1>&-; exec /bin/sleep 5"] {
+                let mut probe = WatchdogProbe::default();
+                let error = probe
+                    .capture(
+                        "/bin/sh",
+                        &["-c", command],
+                        Instant::now() + Duration::from_millis(150),
+                    )
+                    .unwrap_err();
+                assert!(error.contains("helper timed out"), "{error}");
+                reap_stopped_helper(&mut probe);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

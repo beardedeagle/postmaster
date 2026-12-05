@@ -5,12 +5,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 use rustix::runtime_448b8ad740e2a26f as runtime;
+
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::adapter::KeyNaming;
 use crate::bundle::{parse_bundle, resolve_bundle};
@@ -24,6 +28,7 @@ use crate::secret_files::{
     open_secrets_dir, prune_stale_at,
 };
 use crate::server::{fetch_bytes_with_options, log, read_regular_capped};
+use crate::watchdog::{self, Managed};
 
 /// Guard deferring termination signals across the window where plaintext
 /// secret files exist on the ramdisk/tmpfs. A
@@ -196,11 +201,30 @@ impl Drop for TerminationGuard {
     }
 }
 
-/// Read and deserialize an ExecConfig from a JSON file. Shared by
-/// `check_config` (validate-only) and `exec` (validate + materialize).
+/// Read and deserialize an exec configuration from a JSON file.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read or parsed.
 pub fn parse_exec_config(config_path: &Path) -> Result<ExecConfig, String> {
+    load_exec_config(config_path).map(|(config, _)| config)
+}
+
+/// Read an exec configuration and hash the exact bytes that were parsed.
+///
+/// # Errors
+///
+/// Returns an error if the configuration cannot be read or parsed.
+pub(crate) fn read_exec_config(config_path: &Path) -> Result<(ExecConfig, [u8; 32]), String> {
+    let (config, raw) = load_exec_config(config_path)?;
+    Ok((config, Sha256::digest(&raw).into()))
+}
+
+fn load_exec_config(config_path: &Path) -> Result<(ExecConfig, Zeroizing<Vec<u8>>), String> {
     let raw = read_regular_capped(config_path, rustix::fs::OFlags::empty())?;
-    serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", config_path.display()))
+    let config =
+        serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
+    Ok((config, raw))
 }
 
 /// Validate the public shape of an exec config without decrypting,
@@ -324,9 +348,150 @@ fn decrypt(cfg: &ExecConfig) -> Result<(Resolved, Vec<(String, String)>), String
     Ok((resolved, failed))
 }
 
+struct FileProjection {
+    fd: OwnedFd,
+    path: PathBuf,
+    managed: Option<Managed>,
+}
+
+impl FileProjection {
+    fn open(cfg: &ExecConfig, raw_config: &[u8]) -> Result<Self, String> {
+        let dir = cfg
+            .secrets_dir
+            .as_deref()
+            .ok_or("file projection requires secrets_dir")?;
+        let fd = match &cfg.verify_ramdisk {
+            Some(mount) => open_verified_ramdisk_dir(mount, dir)?,
+            None => open_secrets_dir(dir)
+                .map_err(|e| format!("{}: {e} (refusing to follow a symlink)", dir.display()))?,
+        };
+        let path = crate::secret_files::validate_projection(&fd, dir)?;
+        let managed = if let Some(socket) = &cfg.watchdog_socket {
+            let digest = Sha256::digest(raw_config).into();
+            Some(Managed::begin(socket, digest, &fd)?)
+        } else {
+            watchdog::require_legacy(&fd)?;
+            None
+        };
+        Ok(Self { fd, path, managed })
+    }
+
+    fn publish<T>(&self, write: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if let Some(managed) = &self.managed {
+            managed.publish(&self.fd, write)
+        } else {
+            write()
+        }
+    }
+
+    fn report_abort(&self, managed: &Managed, written: &[String]) {
+        if let Err(error) = managed.abort(&self.fd, written) {
+            log(&format!("exec: watchdog abort: {error}"));
+        }
+    }
+
+    fn abort_launch(&self, written: &[String]) {
+        if let Some(managed) = &self.managed {
+            self.report_abort(managed, written);
+        } else {
+            cleanup_written(&self.fd, written);
+        }
+    }
+}
+
+fn materialize_files(
+    cfg: &ExecConfig,
+    projection: &FileProjection,
+    verify_keys: bool,
+    extra: &mut Vec<(OsString, OsString)>,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
+    let (resolved, failed) = decrypt(cfg)?;
+    if verify_keys {
+        verify_key_freshness(&failed)?;
+    }
+    if projection.managed.is_none() {
+        let keep_keys: Vec<String> = resolved.iter().map(|(key, _)| key.clone()).collect();
+        prune_stale_at(&projection.fd, &projection.path, &keep_keys)?;
+    }
+    let result = projection.publish(|| {
+        let mut writer = SecretFileWriter::new(&projection.fd, &projection.path);
+        written.reserve(resolved.len());
+        for (key, value) in &resolved {
+            let path = writer.write(key, value)?;
+            written.push(key.clone());
+            extra.push((OsString::from(format!("{key}_FILE")), path.into_os_string()));
+            if cfg.passthrough.iter().any(|name| name == key) {
+                if value.contains(&0) {
+                    return Err(format!("{key}: passthrough value contains NUL"));
+                }
+                extra.push((
+                    OsString::from(key.clone()),
+                    OsString::from_vec(value.to_vec()),
+                ));
+            }
+        }
+        let mut env_names = HashSet::with_capacity(extra.len());
+        for (name, _) in extra.iter() {
+            if !env_names.insert(name) {
+                return Err(format!(
+                    "{}: duplicate files-mode environment variable",
+                    name.to_string_lossy()
+                ));
+            }
+        }
+        Ok(())
+    });
+    if result.is_err() && projection.managed.is_none() {
+        cleanup_failed_launch(&projection.fd, &projection.path, written);
+    }
+    result
+}
+
+fn materialize_credentials(
+    cfg: &ExecConfig,
+    projection: &FileProjection,
+    extra: &mut Vec<(OsString, OsString)>,
+    written: &mut Vec<String>,
+) -> Result<(), String> {
+    if projection.managed.is_none() {
+        prune_stale_at(&projection.fd, &projection.path, &cfg.credential_keys)?;
+    }
+    let mut writer = SecretFileWriter::new(&projection.fd, &projection.path);
+    written.reserve(cfg.credential_keys.len());
+    for key in &cfg.credential_keys {
+        let source = cfg
+            .sockets
+            .get(key)
+            .ok_or_else(|| format!("{key}: no socket mapped in exec config"))?;
+        // Keep the credential roundtrip outside the lifecycle gate.
+        let output =
+            fetch_bytes_with_options(&source.path, source.protocol, Some(source.server_uid))
+                .and_then(|value| projection.publish(|| writer.write(key, &value)));
+        let path = match output {
+            Ok(path) => path,
+            Err(error) => {
+                if projection.managed.is_none() {
+                    cleanup_failed_launch(&projection.fd, &projection.path, written);
+                }
+                return Err(error);
+            }
+        };
+        written.push(key.clone());
+        extra.push((OsString::from(format!("{key}_FILE")), path.into_os_string()));
+    }
+    extra.push((
+        OsString::from("CREDENTIALS_DIRECTORY"),
+        projection.path.as_os_str().to_os_string(),
+    ));
+    Ok(())
+}
+
 /// Decrypt configured secret inputs, inject them into the child
 /// context, and `execvp` the target binary. The process image is
 /// replaced — this function never returns on success.
+/// With a watchdog, the launcher registers the directory before resolving
+/// secrets and arms the monitor before exec.
 ///
 /// # Errors
 ///
@@ -334,104 +499,50 @@ fn decrypt(cfg: &ExecConfig) -> Result<(Resolved, Vec<(String, String)>), String
 /// launch fails. Files-mode pointers and passthrough variables must have
 /// distinct environment names.
 pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<(), String> {
-    let cfg = parse_exec_config(config_path)?;
+    let (cfg, raw_config) = load_exec_config(config_path)?;
     cfg.validate_shape()?;
 
     let program = argv.first().ok_or("exec: empty argv")?;
-    // Defer termination signals until the fork/exec below, so a signal landing
-    // mid-write can't strand plaintext on disk (see TerminationGuard docs). The
-    // fork-child monitor inherits the blocked mask and keeps it for life; the parent
-    // restores the saved mask before execvp.
+    // Both the publication window and the fork inherit the blocked stop signals.
     let sig_guard = TerminationGuard::block();
-    let mut extra: Vec<(OsString, OsString)> = Vec::new();
-    // Names of plaintext files written beneath the pinned secrets-dir fd, tracked
-    // across the match so the failure paths (and the monitor, post-fork) can unlink
-    // them fd-relative.
-    let mut written: Vec<String> = Vec::new();
-    // The pinned secrets-dir fd (Files / Credentials-fetch modes only). Opened ONCE
-    // with O_DIRECTORY|O_NOFOLLOW|O_RDONLY|CLOEXEC and kept until after the
-    // exec-failure cleanup, so every write and every cleanup unlink is relative to the
-    // same pinned inode. Across the fork the monitor inherits the fd (CLOEXEC fires
-    // only on exec, which the monitor never performs) and holds it for the service's
-    // lifetime.
-    let mut secrets_dir_fd: Option<std::os::fd::OwnedFd> = None;
+    if cfg.mode == ExecMode::Credentials {
+        if cfg.credential_keys.is_empty() {
+            return Err("credentials mode requires credential_keys".into());
+        }
+        validate_credential_keys(&cfg.credential_keys)?;
+    }
+    let file_projection = cfg.mode == ExecMode::Files
+        || (cfg.mode == ExecMode::Credentials && !cfg.sockets.is_empty());
+    let projection = if file_projection {
+        Some(FileProjection::open(&cfg, &raw_config)?)
+    } else {
+        None
+    };
+    drop(raw_config);
 
-    match cfg.mode {
+    let mut extra: Vec<(OsString, OsString)> = Vec::new();
+    let mut written: Vec<String> = Vec::new();
+    let materialized = match cfg.mode {
         ExecMode::Env => {
             let (resolved, failed) = decrypt(&cfg)?;
             if verify_keys {
                 verify_key_freshness(&failed)?;
             }
             extra = env_pairs(&resolved)?;
-            // resolved (Zeroizing<Vec<u8>> values) dropped here —
-            // decrypted values zeroized before execvp. Only the env
-            // array (extra: OsString pairs) survives to execvp, which
-            // the kernel needs to build the child's environ.
-            drop(resolved);
+            Ok(())
         }
-        ExecMode::Files => {
-            let dir = cfg
-                .secrets_dir
-                .as_deref()
-                .ok_or("files mode requires secrets_dir")?;
-            let dir_fd = match &cfg.verify_ramdisk {
-                Some(mp) => open_verified_ramdisk_dir(mp, dir)?,
-                None => open_secrets_dir(dir).map_err(|e| {
-                    format!("{}: {e} (refusing to follow a symlink)", dir.display())
-                })?,
-            };
-            let projected_dir = crate::secret_files::validate_projection(&dir_fd, dir)?;
-            let dir = projected_dir.as_path();
-            let (resolved, failed) = decrypt(&cfg)?;
-            if verify_keys {
-                verify_key_freshness(&failed)?;
-            }
-            // Prune stale secret files from a prior launch before writing new ones.
-            let keep_keys: Vec<String> = resolved.iter().map(|(k, _)| k.clone()).collect();
-            prune_stale_at(&dir_fd, dir, &keep_keys)?;
-            let mut writer = SecretFileWriter::new(&dir_fd, dir);
-            written.reserve(resolved.len());
-            for (k, v) in &resolved {
-                let path = match writer.write(k, v) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        cleanup_failed_launch(&dir_fd, dir, &written);
-                        return Err(e);
-                    }
-                };
-                written.push(k.clone());
-                extra.push((OsString::from(format!("{k}_FILE")), path.into_os_string()));
-                if cfg.passthrough.iter().any(|p| p == k) {
-                    if v.contains(&0) {
-                        cleanup_failed_launch(&dir_fd, dir, &written);
-                        return Err(format!("{k}: passthrough value contains NUL"));
-                    }
-                    extra.push((OsString::from(k.clone()), OsString::from_vec(v.to_vec())));
-                }
-            }
-            let mut env_names = HashSet::with_capacity(extra.len());
-            for (name, _) in &extra {
-                if !env_names.insert(name) {
-                    cleanup_failed_launch(&dir_fd, dir, &written);
-                    return Err(format!(
-                        "{}: duplicate files-mode environment variable",
-                        name.to_string_lossy()
-                    ));
-                }
-            }
-            // resolved (Zeroizing<Vec<u8>> values) dropped here —
-            // decrypted values zeroized before execvp. File pointers and
-            // any passthrough plaintext remain in extra for the child.
-            drop(resolved);
-            secrets_dir_fd = Some(dir_fd);
-        }
+        ExecMode::Files => materialize_files(
+            &cfg,
+            projection.as_ref().ok_or("missing file projection")?,
+            verify_keys,
+            &mut extra,
+            &mut written,
+        ),
         ExecMode::Credentials => {
-            if cfg.credential_keys.is_empty() {
-                return Err("credentials mode requires credential_keys".into());
-            }
-            validate_credential_keys(&cfg.credential_keys)?;
-            if cfg.sockets.is_empty() {
-                // systemd path: pid 1 already materialized the credentials.
+            if let Some(projection) = &projection {
+                materialize_credentials(&cfg, projection, &mut extra, &mut written)
+            } else {
+                // PID 1 owns these credential files; only project their paths.
                 let dir = crate::key_source::credential_directory()?
                     .ok_or("postmaster credentials expected but CREDENTIALS_DIRECTORY is unset")?;
                 let dir = crate::secret_files::validate_directory_path(&dir)?;
@@ -455,57 +566,17 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
                         dir.join(k).into_os_string(),
                     ));
                 }
-            } else {
-                // Local socket path, normally used with launchd.
-                let dir = cfg
-                    .secrets_dir
-                    .as_deref()
-                    .ok_or("credentials(fetch) mode requires secrets_dir")?;
-                let dir_fd = match &cfg.verify_ramdisk {
-                    Some(mp) => open_verified_ramdisk_dir(mp, dir)?,
-                    None => open_secrets_dir(dir).map_err(|e| {
-                        format!("{}: {e} (refusing to follow a symlink)", dir.display())
-                    })?,
-                };
-                let projected_dir = crate::secret_files::validate_projection(&dir_fd, dir)?;
-                let dir = projected_dir.as_path();
-                // Prune stale credential files from a prior launch.
-                prune_stale_at(&dir_fd, dir, &cfg.credential_keys)?;
-                let mut writer = SecretFileWriter::new(&dir_fd, dir);
-                written.reserve(cfg.credential_keys.len());
-                for k in &cfg.credential_keys {
-                    let source = cfg
-                        .sockets
-                        .get(k)
-                        .ok_or_else(|| format!("{k}: no socket mapped in exec config"))?;
-                    let bytes = match fetch_bytes_with_options(
-                        &source.path,
-                        source.protocol,
-                        Some(source.server_uid),
-                    ) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            cleanup_failed_launch(&dir_fd, dir, &written);
-                            return Err(e);
-                        }
-                    };
-                    let path = match writer.write(k, &bytes) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            cleanup_failed_launch(&dir_fd, dir, &written);
-                            return Err(e);
-                        }
-                    };
-                    written.push(k.clone());
-                    extra.push((OsString::from(format!("{k}_FILE")), path.into_os_string()));
-                }
-                extra.push((
-                    OsString::from("CREDENTIALS_DIRECTORY"),
-                    dir.as_os_str().to_os_string(),
-                ));
-                secrets_dir_fd = Some(dir_fd);
+                Ok(())
             }
         }
+    };
+    if let Err(error) = materialized {
+        if let Some(projection) = &projection
+            && let Some(managed) = &projection.managed
+        {
+            projection.report_abort(managed, &written);
+        }
+        return Err(error);
     }
 
     // Zeroization is complete at this point (the key ring dropped inside
@@ -530,18 +601,16 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
     // production fork parent is single-threaded at fork, so no malloc
     // lock can be held by another thread; under `cargo test`
     // (multithreaded) test children fork with no `extra` to scrub.
-    // rustix deliberately has no fork wrapper; on Linux this is the one
-    // libc FFI call on the exec path, flagged in
-    // docs/src/unsafe-code/monitor.md.
+    // rustix deliberately has no fork wrapper.
     match unsafe { libc::fork() } {
         -1 => {
             // No monitor means no stop semantics and no cleanup on
             // abnormal death: fail closed like an exec failure rather
             // than launch unsupervised.
-            if let Some(dir_fd) = &secrets_dir_fd {
-                cleanup_written(dir_fd, &written);
-            }
             let err = std::io::Error::last_os_error();
+            if let Some(projection) = &projection {
+                projection.abort_launch(&written);
+            }
             log(&format!("exec {}: fork: {err}", program.to_string_lossy()));
             return Err(format!("exec {}: fork: {err}", program.to_string_lossy()));
         }
@@ -559,9 +628,25 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
             for (k, v) in extra {
                 drop(monitor::wipe_pair(k, v));
             }
-            monitor::run(service_pid, secrets_dir_fd, written);
+            let dir_fd = projection.as_ref().map(|projection| &projection.fd);
+            let managed = projection
+                .as_ref()
+                .and_then(|projection| projection.managed.as_ref());
+            monitor::run(service_pid, dir_fd, written, managed);
         }
-        _ => {}
+        child => {
+            if let Some(projection) = &projection
+                && let Some(managed) = &projection.managed
+            {
+                let armed = u32::try_from(child)
+                    .map_err(|_| "exec: invalid monitor pid".to_string())
+                    .and_then(|monitor| managed.arm(&projection.fd, monitor));
+                if let Err(error) = armed {
+                    projection.report_abort(managed, &written);
+                    return Err(error);
+                }
+            }
+        }
     }
     // Parent only from here (the fork-child diverged). Restore the
     // pre-guard signal mask so the service starts with a clean signal
@@ -584,8 +669,8 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
     // Remove them before returning the error. The monitor watching this process fires
     // on the imminent exit and cleans again — unlinkat of already-removed names is a
     // no-op.
-    if let Some(dir_fd) = &secrets_dir_fd {
-        cleanup_written(dir_fd, &written);
+    if let Some(projection) = &projection {
+        projection.abort_launch(&written);
     }
     log(&format!("exec {}: {err}", program.to_string_lossy()));
     Err(format!("exec {}: {err}", program.to_string_lossy()))

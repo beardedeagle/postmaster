@@ -2,7 +2,7 @@
 
 A sibling process watches the service until it exits.
 It forwards stop signals, escalates to SIGKILL after a 250 ms grace, and
-removes secret files after exit, a crash, or `kill -9`. It scrubs projected
+attempts cleanup after exit, a crash, or `kill -9`. It scrubs projected
 environment pairs but retains the launcher's original environment.
 
 ## Lifecycle
@@ -10,12 +10,20 @@ environment pairs but retains the launcher's original environment.
 ```mermaid
 sequenceDiagram
     participant L as Launcher (parent)
+    participant W as Watchdog
     participant M as Monitor (fork-child)
     participant S as Service (exec'd parent)
 
-    L->>L: block stop signals, materialize, wipe ring and resolved buffers
+    L->>L: block stop signals
+    opt Enrolled projection
+        L->>W: register the opened directory
+    end
+    L->>L: materialize, wipe ring and resolved buffers
     L->>M: fork()
     Note over M: scrub projected pairs, retain original environment, keep mask blocked
+    opt Enrolled projection
+        L->>W: register and arm the monitor
+    end
     L->>S: restore mask, execvp becomes service
     loop poll tick
         M->>S: liveness (pidfd+poll / kqueue NOTE_EXIT)
@@ -60,9 +68,11 @@ handlers anywhere), forwards stops to the service, escalates to SIGKILL
 after a 250 ms grace (a single global security policy, deliberately not
 configurable), watches liveness (pidfd+poll on Linux, kqueue
 `EVFILT_PROC`/`NOTE_EXIT` on macOS, parent-relationship checks plus
-`kill(pid, 0)` as fallback), and runs `cleanup_written` before exiting
-once it observes the service's exit. Unlink failures are logged and can
-leave files for integration cleanup, storage teardown, or startup pruning.
+`kill(pid, 0)` as fallback), and attempts cleanup before exiting.
+For an enrolled projection, the monitor verifies its ownership record
+under the lifecycle lock before unlinking. The watchdog can reconcile
+files the monitor leaves behind. For a standalone projection, integration
+hooks, storage teardown, or startup pruning provide cleanup backstops.
 
 The scrub does not erase the monitor's original process environment.
 Private keys supplied through environment variables can remain there for
@@ -73,9 +83,9 @@ exposure. See [Private-key environment variables](../architecture/threat-model.m
 
 - **`fork(2)` has no rustix wrapper** (a deliberate rustix omission), so
   it is a direct libc call on both platforms. On Linux this is the
-  **single libc FFI call on the exec path** — an explicit, review-gated
-  exception to the "rustix linux_raw / no libc FFI on Linux" doctrine.
-  Everything else on the Linux leg is rustix.
+  direct libc call used by the legacy exec path. Managed launches also
+  verify watchdog socket peers as described below. The Linux monitor's
+  signal operations still use rustix.
 - **Linux signal masking and synchronous consumption** use rustix's
   experimental runtime API (`kernel_sigprocmask`, `kernel_sigwait`,
   `kernel_sigpending`, `exit_group`) — rustix's experimental, doc-hidden
@@ -110,6 +120,37 @@ are reaped, so NOTE_EXIT registration on an already-exited service fails
 rustix 1.1.6 exports the experimental API as `runtime_448b8ad740e2a26f`.
 The launcher and monitor import it as `runtime`.
 
+## Independent watchdog
+
+The managed launcher and watchdog use native peer credentials in
+`src/watchdog/wire.rs`. Linux `SO_PEERCRED` reads into a checked
+`ucred` so a PID of zero in another namespace is rejected before
+constructing a process identity. Darwin uses `getpeereid` and
+`LOCAL_PEERPID` with checked lengths and a positive PID. Received
+descriptors are owned once and closed on exec.
+
+In `src/watchdog/platform.rs`, Linux `SO_PEERPIDFD` returns a new
+descriptor tied to the authenticated process. Darwin uses public libproc
+process information, the kernel boot UUID, and a `kqueue` exit watch.
+Buffers match the native types, and return codes and lengths are checked
+before use. The Darwin filesystem identifier is copied from the
+initialized kernel filesystem metadata. A managed monitor reads a bounded
+binary ownership record and checks it against its inherited descriptors
+without allocating. It never opens another descriptor to the lock inode
+while holding that POSIX lock.
+
+Linux `src/watchdog/systemd.rs` adopts the manager-passed descriptors only
+after checking the activation PID, count, names, and descriptor state.
+Each adopted descriptor has exactly one Rust owner and is closed on
+exec. Generation-specific slot names tie restored payload and process
+descriptors to the matching ownership record. The receipt barrier uses a
+standard-library pipe and waits for systemd to close its copy of the write
+end.
+
+The process-watch test forks with an empty child workload. The child uses
+only descriptor close, read, and `_exit`, then the parent reaps it and checks
+the watch.
+
 ## UB vectors and mitigations
 
 | Vector | Description | Mitigation |
@@ -129,7 +170,7 @@ The launcher and monitor import it as `runtime`.
 | Risk | Likelihood | Impact |
 |------|------------|--------|
 | rustix `runtime` API changes in a future rustix | Low (lockfile-pinned; build fails loudly at update time) | Build breakage, not a runtime defect |
-| Monitor dies before the service | Monitor failure or external termination | Cleanup falls to integration-provided `ExecStopPost`, ramdisk teardown, and next-launch `prune_stale` |
+| Monitor dies before the service | Monitor failure or external termination | The watchdog reconciles enrolled storage. Standalone cleanup falls to integration hooks, ramdisk teardown, and next-launch pruning |
 | Job-control stop (SIGTSTP) of the monitor's process group | Interactive sessions only | The monitor suspends with the service; cleanup waits for continuation — backstops remain |
 | Service unkillable in D-state after SIGKILL | Kernel pathology | The monitor's post-SIGKILL death wait is unbounded by design (abandoning cleanup is worse); the manager's own escalation path still applies |
 | Polling fallback without an event watch | pidfd or kqueue unavailable | Cleanup follows the parent change at the polling interval; it does not wait for reaping |

@@ -1,8 +1,8 @@
 //! Sibling launch monitor — a per-service fork-child that forwards stop
 //! signals and attempts plaintext cleanup when it observes service exit.
-//! Unlink failures are logged. If the monitor exits or is killed first,
-//! any remaining cleanup depends on integration hooks, storage teardown,
-//! or pruning on a subsequent launch.
+//! Unlink failures are logged. If the monitor exits first, the watchdog
+//! reconciles enrolled storage. Standalone launches rely on integration
+//! hooks, storage teardown, or pruning on a subsequent launch.
 //!
 //! The launcher forks the monitor after validation, plaintext writes, and
 //! zeroization of the key ring and resolved values, immediately before `execvp`.
@@ -49,10 +49,13 @@
 //! `free()` in the child) — sound only because no other thread exists to
 //! hold a malloc lock; under `cargo test` (multithreaded) test children
 //! fork with an empty `extra`, so no child ever frees there. Otherwise:
-//! no allocation, no stdio locks — only signal mask/wait ops,
+//! no allocation or stdio locks. Supervision uses signal mask/wait ops,
 //! `pidfd_open`/`poll`/`kevent`, `getppid`, `kill`/`pidfd_send_signal`, `unlinkat`,
 //! `nanosleep`, raw `write(2)` for diagnostics, and `_exit`/`exit_group`.
-//! All inputs (`names`, the dir fd) are allocated pre-fork and moved in.
+//! Managed cleanup also takes the inherited lifecycle lock, reads the fixed
+//! ownership record, and verifies the pinned storage and entries with
+//! descriptor-relative calls before unlinking. The launcher prepares the
+//! names and opens the descriptors before forking.
 //! Exit never runs destructors, atexit handlers, or stdio flushes
 //! (inherited buffers must not flush twice).
 
@@ -73,6 +76,7 @@ use rustix::runtime_448b8ad740e2a26f::{self as runtime, KernelSigSet};
 use std::os::fd::{AsRawFd, FromRawFd};
 
 use crate::secret_files::cleanup_written;
+use crate::watchdog::Managed;
 
 /// Scrub one inherited env pair in place and return the wiped buffers
 /// (threat model: monitor inherited heap). The fork-child monitor
@@ -119,9 +123,23 @@ const ZERO_TIMESPEC: rustix::event::Timespec = rustix::event::Timespec {
 /// service exit and attempting cleanup. `dir_fd`/`names` are the pinned
 /// secrets-dir fd and written entry names from the launcher; both are
 /// absent in env mode (cleanup is then a no-op, but the monitor still
-/// runs — uniform stop semantics).
-pub(crate) fn run<Fd: AsFd>(service_pid: Pid, dir_fd: Option<Fd>, names: Vec<String>) -> ! {
-    run_inner(service_pid, dir_fd, names, GRACE, POLL_INTERVAL, true)
+/// runs). An enrolled projection uses the inherited ownership capability
+/// to authorize cleanup after confirming the exact owner has exited.
+pub(crate) fn run<Fd: AsFd>(
+    service_pid: Pid,
+    dir_fd: Option<Fd>,
+    names: Vec<String>,
+    managed: Option<&Managed>,
+) -> ! {
+    run_inner(
+        service_pid,
+        dir_fd,
+        names,
+        GRACE,
+        POLL_INTERVAL,
+        true,
+        managed,
+    )
 }
 
 /// The monitor loop, parameterized for deterministic tests.
@@ -132,37 +150,54 @@ fn run_inner<Fd: AsFd>(
     grace: Duration,
     poll_interval: Duration,
     service_is_parent: bool,
+    managed: Option<&Managed>,
 ) -> ! {
     block_monitor_signals();
     let set = stop_sigset();
     let watch = Watch::new(service_pid, service_is_parent);
     loop {
-        if watch.dead(service_pid) {
-            cleanup_and_exit(dir_fd.as_ref(), &names);
+        if owner_exited(&watch, service_pid, managed.is_some()) {
+            cleanup_and_exit(dir_fd.as_ref(), &names, managed);
         }
         if let Some(sig) = take_pending_stop(&set) {
             // Stop semantics (diverges): forward, bounded grace, SIGKILL
             // escalation, then clean and exit.
             signal_service(&watch, service_pid, sig);
-            if !wait_for_death(&watch, service_pid, grace, poll_interval) {
+            if !wait_for_death(&watch, service_pid, grace, poll_interval, managed.is_some()) {
                 monitor_log("postmaster monitor: grace expired; escalating to SIGKILL");
                 signal_service(&watch, service_pid, Signal::KILL);
-                while !watch.dead(service_pid) {
+                while !owner_exited(&watch, service_pid, managed.is_some()) {
                     std::thread::sleep(poll_interval);
                 }
             }
-            cleanup_and_exit(dir_fd.as_ref(), &names);
+            cleanup_and_exit(dir_fd.as_ref(), &names, managed);
         }
         std::thread::sleep(poll_interval);
     }
 }
 
+fn owner_exited(watch: &Watch, pid: Pid, managed: bool) -> bool {
+    if managed {
+        // The launcher is this monitor's original parent. Reparenting
+        // proves its exit even when installing or polling a watch failed.
+        rustix::process::getppid() != Some(pid) || watch.observed_exit(pid)
+    } else {
+        watch.dead(pid)
+    }
+}
+
 /// Wait up to `grace` for the service to die. Returns true when death is
 /// confirmed within the grace window.
-fn wait_for_death(watch: &Watch, pid: Pid, grace: Duration, poll_interval: Duration) -> bool {
+fn wait_for_death(
+    watch: &Watch,
+    pid: Pid,
+    grace: Duration,
+    poll_interval: Duration,
+    managed: bool,
+) -> bool {
     let deadline = Instant::now() + grace;
     loop {
-        if watch.dead(pid) {
+        if owner_exited(watch, pid, managed) {
             return true;
         }
         let now = Instant::now();
@@ -176,9 +211,17 @@ fn wait_for_death(watch: &Watch, pid: Pid, grace: Duration, poll_interval: Durat
 /// Unlink the written plaintext files (fd-relative, best-effort — an
 /// already-vanished entry is ignored) and exit the monitor. Never
 /// returns.
-fn cleanup_and_exit<Fd: AsFd>(dir_fd: Option<&Fd>, names: &[String]) -> ! {
+fn cleanup_and_exit<Fd: AsFd>(
+    dir_fd: Option<&Fd>,
+    names: &[String],
+    managed: Option<&Managed>,
+) -> ! {
     if let Some(fd) = dir_fd {
-        cleanup_written(fd, names);
+        if let Some(managed) = managed {
+            managed.monitor_cleanup(fd, names);
+        } else {
+            cleanup_written(fd, names);
+        }
     } else if !names.is_empty() {
         // Unreachable from the launcher (names are only tracked in fd
         // modes); logged so a future caller regression is visible.
@@ -281,20 +324,20 @@ impl Watch {
                 parent.is_some() && rustix::process::getppid() != *parent
                     || matches!(test_kill_process(pid), Err(Errno::SRCH))
             }
-            Self::Pidfd(fd) => {
-                let mut fds = [PollFd::new(fd, PollFlags::IN)];
-                match poll(&mut fds, Some(&ZERO_TIMESPEC)) {
-                    // POLLIN: the process has terminated (fires at exit,
-                    // not at reap — zombie-proof). POLLERR is treated as
-                    // dead too: a pidfd that errors cannot supervise.
-                    Ok(_) => fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR),
-                    // A failed poll means "unknown", not "dead": keep
-                    // watching rather than abandon supervision.
-                    Err(_) => false,
-                }
-            }
+            // Legacy supervision treats POLLERR as loss of supervision too.
+            Self::Pidfd(fd) => pidfd_events(fd, PollFlags::IN | PollFlags::ERR),
         }
     }
+
+    fn observed_exit(&self, _pid: Pid) -> bool {
+        matches!(self, Self::Pidfd(fd) if pidfd_events(fd, PollFlags::IN))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_events(fd: &OwnedFd, flags: PollFlags) -> bool {
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    poll(&mut fds, Some(&ZERO_TIMESPEC)).is_ok() && fds[0].revents().intersects(flags)
 }
 
 /// The service liveness watch (see the Linux leg).
@@ -374,27 +417,37 @@ impl Watch {
                     || matches!(test_kill_process(pid), Err(Errno::SRCH))
             }
             Self::Kqueue(kq) => {
-                // SAFETY: `ev`/`ts` are valid stack locals that outlive
-                // the call; a zero timeout makes kevent(2) a non-blocking
-                // queue drain; the queue fd is valid (owned).
-                unsafe {
-                    let mut ev: libc::kevent = std::mem::zeroed();
-                    let ts = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 0,
-                    };
-                    if libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) > 0 {
-                        // The queue holds only the one NOTE_EXIT knote.
-                        return true;
-                    }
-                }
                 // Defense-in-depth net for any exit the knote misses
                 // (xnu attach subtleties): ESRCH is race-free "definitely
                 // gone". The registration-time case of this race returns
                 // Watch::Dead above instead.
-                matches!(test_kill_process(pid), Err(Errno::SRCH))
+                kqueue_exit(kq, None) || matches!(test_kill_process(pid), Err(Errno::SRCH))
             }
         }
+    }
+
+    fn observed_exit(&self, pid: Pid) -> bool {
+        matches!(self, Self::Kqueue(kq) if kqueue_exit(kq, Some(pid)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn kqueue_exit(kq: &OwnedFd, expected: Option<Pid>) -> bool {
+    // SAFETY: The owned queue is valid. The event buffer and timeout live
+    // through the syscall, and a zero timeout makes the wait non-blocking.
+    unsafe {
+        let mut event: libc::kevent = std::mem::zeroed();
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut event, 1, &timeout) > 0
+            && expected.is_none_or(|pid| {
+                event.ident == pid.as_raw_pid() as usize
+                    && event.filter == libc::EVFILT_PROC
+                    && event.fflags & libc::NOTE_EXIT != 0
+                    && event.flags & libc::EV_ERROR == 0
+            })
     }
 }
 

@@ -150,6 +150,7 @@ Every field except `mode` has a default, so a minimal config is just
 | `credential_keys` | array of strings | `[]` | `credentials` mode: keys to expose as `$CREDENTIALS_DIRECTORY/<KEY>`. Required (non-empty) for that mode. |
 | `sockets` | map of key → socket descriptor | `{}` | Each descriptor requires `path`, `protocol`, and `server_uid`. Non-empty selects local Unix socket fetching on either OS; empty means systemd already materialized the credentials via `LoadCredential=`. |
 | `verify_ramdisk` | path or `null` | `null` | darwin only: require a RAM-backed HFS mount and a service-owned `secrets_dir` on that device. The verified directory handle is retained for plaintext I/O. |
+| `watchdog_socket` | absolute Unix socket path or `null` | `null` | Opt into independent cleanup for files mode or local credentials fetching. |
 
 Note the field name is `verify_ramdisk`, not `ramdisk` or `ramdisk_mount` —
 match it exactly.
@@ -207,14 +208,26 @@ omits the field. `strict` defaults to `true`; credentials mode rejects
 
 | Mode | Rejected if present (non-default) |
 |---|---|
-| `env` | `secrets_dir`, `credential_keys`, `sockets`, `verify_ramdisk`, `passthrough` |
+| `env` | `secrets_dir`, `credential_keys`, `sockets`, `verify_ramdisk`, `watchdog_socket`, `passthrough` |
 | `files` | `credential_keys`, `sockets` |
 | `credentials` | `keys`, `env_files`, `bundle_files`, `overload`, `passthrough`, `strict: false` |
 
 The systemd credentials path, selected by empty `sockets`, also rejects
-`secrets_dir` and `verify_ramdisk`. Those fields apply only when Postmaster
-writes plaintext files. The JSON Schema covers these field rules; the parser
-also checks that socket mappings match `credential_keys` exactly.
+`secrets_dir`, `verify_ramdisk`, and `watchdog_socket`. These fields apply
+only when Postmaster writes plaintext files. The JSON Schema covers these
+mode rules. The parser also checks that socket mappings match
+`credential_keys` exactly.
+
+**Watchdog-managed directories.** The launcher registers the opened
+directory before resolving or publishing secrets. Enrollment requires an
+absolute `secrets_dir` and, on macOS, an absolute `verify_ramdisk` path.
+A single owner can publish, and only cleanup authorized for that owner
+can unlink its files.
+The watchdog must arm the monitor before the launcher replaces itself.
+Child PID, signal handling, and the projected paths and permissions stay
+the same. The watchdog rejects a launch if it cannot prove custody or
+reconcile the previous generation. `exec --check` validates these path
+requirements without connecting. See [watchdog setup](cli.md#watchdog).
 
 ## Key-source list (`keys`)
 

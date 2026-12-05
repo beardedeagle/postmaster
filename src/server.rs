@@ -1014,10 +1014,11 @@ fn preflight_credentials(
 /// Load keys under the configured source's custody rules, bind sockets, and serve credential requests.
 ///
 /// The caller applies process hardening. Normally runs until process termination.
+/// A single socket is served on the calling thread.
 ///
 /// # Errors
-/// Returns startup failures and worker panics observed while joining. Builds
-/// with abort-on-panic terminate on a panic.
+/// Returns startup failures and unwinding panics observed while serving a single
+/// socket or joining workers. Builds with abort-on-panic terminate on a panic.
 pub fn run(args: &Args) -> Result<(), String> {
     let raw = read_regular_capped(&args.config, rustix::fs::OFlags::empty())?;
     let cfg: Config =
@@ -1051,6 +1052,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     }
 
     let listeners = acquire_listeners(&cfg, args.bind, &peer_uids)?;
+    let single_socket = listeners.len() == 1;
     let mut handles = Vec::new();
     for (listener, path) in listeners {
         let entry = match cfg.credentials.get(&path) {
@@ -1068,10 +1070,17 @@ pub fn run(args: &Args) -> Result<(), String> {
         let ring = Arc::clone(&ring);
         let allow = args.allow_nonroot;
         let label = path.clone();
+        let serve_socket = move || serve(listener, path, entry, peer_uid, ring, allow);
+        if single_socket {
+            // A dedicated worker would allocate another stack within the memory-lock budget.
+            log("serving 1 socket(s)");
+            return std::panic::catch_unwind(serve_socket)
+                .map_err(|_| "credential server thread panicked".into());
+        }
         handles.push(
             thread::Builder::new()
                 .name(format!("serve:{}", label.display()))
-                .spawn(move || serve(listener, path, entry, peer_uid, ring, allow))
+                .spawn(serve_socket)
                 .map_err(|e| format!("spawn: {e}"))?,
         );
     }
