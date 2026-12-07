@@ -347,17 +347,22 @@ def _check_bind_custody(fixture, identity):
 
     parent = fixture / "owned"
     parent.mkdir()
+    occupied = parent / "label.sock"
+    contents = b"existing file"
+    occupied.write_bytes(contents)
     os.chown(parent, identity.pw_uid, identity.pw_gid)
     parent.chmod(0o700)
-    config = _bind_config(fixture, [(parent / ("x" * 108), identity.pw_name)])
+    config = _bind_config(fixture, [(occupied, identity.pw_name)])
     result = _run(binary, "--config", config, "--bind", cwd=fixture, capture_output=True, check=False)
-    if result.returncode != 1 or "bind:" not in result.stderr:
-        raise RuntimeError(f"expected an error from the bind: {result.stderr!r}")
+    if result.returncode != 1 or "refusing to replace a non-socket" not in result.stderr:
+        raise RuntimeError(f"daemon did not refuse the regular file: {result.stderr!r}")
     info = parent.stat()
     if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (
         identity.pw_uid, identity.pw_gid, 0o700,
     ):
         raise RuntimeError("failed bind did not restore the peer directory custody")
+    if occupied.read_bytes() != contents:
+        raise RuntimeError("failed bind changed the existing file")
     print("bind custody: shared socket policy and failed bind restoration verified", flush=True)
 
 
