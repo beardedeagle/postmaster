@@ -26,11 +26,11 @@ Every `unsafe` block requires:
 | `launcher.rs` (TerminationGuard: block/block_input/input_pending/restore_mask/Drop) | macOS, Linux | Defer termination across plaintext writes and no-echo input; restore terminal settings before pending signal delivery | [signal-deferral](./signal-deferral.md) |
 | `launcher.rs` (fork(2)) | macOS, Linux | Fork the sibling monitor before exec; rustix has no fork wrapper | [monitor](./monitor.md) |
 | `monitor.rs` (signal mask/wait ops, pidfd+poll / kqueue, `_exit`/`exit_group`) | macOS, Linux | Sibling monitor: synchronous stop consumption, liveness watch, cleanup attempt on observed exit | [monitor](./monitor.md) |
-| `server.rs` (`peer_euid`) | macOS | Peer credential check via `getpeereid(2)` | [macos-libc-boundary](./macos-libc-boundary.md) |
-| `server.rs` (`harden_process`) | macOS, release only | `PT_DENY_ATTACH` anti-debug hardening | [macos-libc-boundary](./macos-libc-boundary.md) |
+| `server/protocol.rs` (`peer_euid`) | macOS | Peer credential check via `getpeereid(2)` | [macos-libc-boundary](./macos-libc-boundary.md) |
+| `server/process.rs` (`harden_process`) | macOS, release only | `PT_DENY_ATTACH` anti-debug hardening | [macos-libc-boundary](./macos-libc-boundary.md) |
 | `secret_files/acl.rs` | macOS | Inspect directory and key-file ACL grants; clear new private-file ACLs | [macos-libc-boundary](./macos-libc-boundary.md#extended-acls) |
 | `test_util/pty.rs` | all, test-only | Create and own pseudo-terminal descriptors for input restoration tests | [signal-deferral](./signal-deferral.md#tests) |
-| `server.rs` (socket activation) | Linux | Raw `getsockopt` validation before `UnixListener::from_raw_fd` on inherited listeners | [systemd-fd-ownership](./systemd-fd-ownership.md) |
+| `server/activation.rs` (socket activation) | Linux | Raw `getsockopt` validation before `UnixListener::from_raw_fd` on inherited listeners | [systemd-fd-ownership](./systemd-fd-ownership.md) |
 | `watchdog/wire.rs` | macOS, Linux | Read and validate Unix socket peer credentials | [monitor](./monitor.md#independent-watchdog) |
 | `watchdog/platform.rs` | macOS, Linux | Adopt peer pidfds on Linux and verify process, boot, and storage identities on macOS | [monitor](./monitor.md#independent-watchdog) |
 | `watchdog/systemd.rs` | Linux | Validate and adopt activation descriptors with close-on-exec | [monitor](./monitor.md#independent-watchdog) |

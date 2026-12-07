@@ -7,7 +7,7 @@ a listening Unix stream socket before adopting it as an owned listener.
 ## Location
 
 ```text
-src/server.rs — socket-activation path (Linux cfg only)
+src/server/activation.rs — socket-activation path (Linux cfg only)
 ```
 
 ## Purpose
