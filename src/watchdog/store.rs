@@ -56,8 +56,6 @@ impl Control {
         check_control_dir(&fd, uid).map_err(|e| format!("watchdog control directory: {e}"))?;
 
         let singleton = open_singleton(&fd, uid)?;
-        fs::fcntl_lock(&singleton, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|e| format!("watchdog already active or singleton unavailable: {e}"))?;
         let lock = match fs::openat(&fd, GATE, PIN | OFlags::RDWR, Mode::empty()) {
             Ok(lock) => lock,
             Err(Errno::NOENT) => {
@@ -183,11 +181,24 @@ fn open_singleton(dir: impl AsFd, uid: u32) -> Result<OwnedFd, String> {
             .map_err(|e| format!("watchdog {SINGLETON}: {e}"))?,
         Err(e) => return Err(format!("watchdog {SINGLETON}: {e}")),
     };
+    lock_singleton(dir, fd, uid)
+}
+
+fn lock_singleton(dir: BorrowedFd<'_>, fd: OwnedFd, uid: u32) -> Result<OwnedFd, String> {
     let info = fs::fstat(&fd).map_err(|e| format!("watchdog {SINGLETON}: {e}"))?;
     if !private(&info, uid) {
         return Err(format!("watchdog {SINGLETON}: untrusted lock file"));
     }
     crate::secret_files::validate_private_file_acl(&fd)?;
+    fs::fcntl_lock(&fd, FlockOperation::NonBlockingLockExclusive)
+        .map_err(|e| format!("watchdog already active or singleton unavailable: {e}"))?;
+    let named = fs::statat(dir, SINGLETON, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| format!("watchdog {SINGLETON}: {e}"))?;
+    if !private(&named, uid) || info.st_dev != named.st_dev || info.st_ino != named.st_ino {
+        return Err(format!(
+            "watchdog {SINGLETON}: lock file changed during acquisition"
+        ));
+    }
     Ok(fd)
 }
 
@@ -521,4 +532,36 @@ fn atomic_private(dir: impl AsFd, name: &str, bytes: &[u8], first: bool) -> Resu
         crate::server::log(&format!("watchdog temporary cleanup: {e}"));
     }
     result
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singleton_refuses_a_lock_that_no_longer_names_the_open_file() {
+        let dir = crate::test_util::temp_dir::TestDir::new("singleton");
+        let directory = crate::secret_files::open_secrets_dir(&dir).unwrap();
+        let create = |name| {
+            let file = fs::openat(
+                &directory,
+                name,
+                PIN | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+                PRIVATE,
+            )
+            .unwrap();
+            fs::fchmod(&file, PRIVATE).unwrap();
+            file
+        };
+        let original = create(SINGLETON);
+        drop(create("replacement"));
+        fs::renameat(&directory, SINGLETON, &directory, "previous").unwrap();
+        fs::renameat(&directory, "replacement", &directory, SINGLETON).unwrap();
+
+        let uid = rustix::process::geteuid().as_raw();
+        let error = lock_singleton(directory.as_fd(), original, uid).unwrap_err();
+        assert!(error.contains("lock file changed"), "{error}");
+        let _current = open_singleton(directory.as_fd(), uid).unwrap();
+    }
 }
