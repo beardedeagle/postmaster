@@ -26,6 +26,7 @@ OPTIONS:\n  \
 --verify-keys    (exec) Preflight key freshness check before exec\n  \
 --recheck        (setup) Check key source access and custody only\n  \
 --unattended     (setup) Non-interactive mode for automation (fail closed)\n  \
+--non-interactive  (setup) Alias for --unattended\n  \
 --force          (setup) Prompt to replace key files or re-seed Keychain items\n  \
 --keys-dir <p>   (setup) Override default keys directory path\n  \
 --version, -V    Print version and exit\n  \
@@ -60,6 +61,7 @@ The socket path may be relative or absolute. Available on Linux and macOS.\n\n\
 OPTIONS:\n  \
 --protocol raw|framed  Match the listener's configured protocol (default: raw)\n  \
 --server-uid <uid>    Require this numeric peer UID before reading bytes\n\n\
+Use -- before a socket path that starts with --.\n\n\
 Raw mode preserves systemd's bytes-to-EOF contract. Framed mode requires\n\
 --server-uid and rejects incomplete or trailing data before writing stdout.\n\
 For socket activation, the peer UID can identify the socket's creator or\n\

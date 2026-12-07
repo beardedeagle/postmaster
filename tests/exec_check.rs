@@ -6,7 +6,7 @@ mod temp_dir;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use postmaster::exec_config::{CredentialSocket, ExecConfig};
+use postmaster::exec_config::{CredentialSocket, ExecConfig, KeySourceSpec};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -159,6 +159,19 @@ fn exec_check_validates_watchdog_storage_paths_without_opening_them() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    let mut files = serde_json::json!({
+        "mode": "files", "keys": ["environment"], "env_files": [".env"],
+        "watchdog_socket": "/run/watchdog.sock",
+        "secrets_dir": "relative", "verify_ramdisk": "/run"
+    });
+    std::fs::write(&config, files.to_string()).unwrap();
+    let out = run_check(&config);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absolute secrets_dir"));
+    files["secrets_dir"] = serde_json::json!("/run/secrets");
+    std::fs::write(&config, files.to_string()).unwrap();
+    assert!(run_check(&config).status.success());
 }
 
 #[test]
@@ -166,14 +179,19 @@ fn exec_check_rejects_invalid_watchdog_socket_paths() {
     let dir = tmpdir("watchdog-path");
     let config = dir.join("exec.json");
     let long_path = format!("/{}.sock", "a".repeat(128));
+    let limit = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let max_length = format!("/{}", "é".repeat((limit - 1) / 2));
+    let too_many_bytes = format!("{max_length}é");
     for path in [
         "",
         "watchdog.sock",
         "/",
+        "/run/",
         "/run/.",
         "/run/..",
         "/run/wd\0.sock",
         &long_path,
+        &too_many_bytes,
     ] {
         let value = serde_json::json!({
             "mode": "files", "keys": [{"file": "keys"}], "env_files": [".env"],
@@ -185,6 +203,17 @@ fn exec_check_rejects_invalid_watchdog_socket_paths() {
         assert!(!out.status.success(), "accepted {path:?}");
         assert!(stderr.contains("watchdog_socket"), "{path:?}: {stderr}");
     }
+    let valid = serde_json::json!({
+        "mode": "files", "keys": [{"file": "keys"}], "env_files": [".env"],
+        "secrets_dir": "/run/secrets", "verify_ramdisk": "/run", "watchdog_socket": max_length
+    });
+    std::fs::write(&config, valid.to_string()).unwrap();
+    let out = run_check(&config);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -346,21 +375,46 @@ fn exec_and_recheck_validate_fallback_key_file_when_reached() {
 fn exec_check_rejects_path_like_credential_source_names() {
     let d = tmpdir("credential-source");
     let cfg = d.join("exec.json");
-    std::fs::write(
-        &cfg,
-        r#"{
-          "mode": "env",
-          "keys": [{"credential": "../postmaster-myapp"}],
-          "env_files": ["/nix/store/example/.env.production"]
-        }"#,
-    )
-    .unwrap();
+    for name in [
+        "../postmaster-myapp",
+        "postmaster-myapp/",
+        "postmaster-myapp/.",
+    ] {
+        let config = serde_json::json!({
+            "mode": "env", "keys": [{"credential": name}], "env_files": [".env"]
+        });
+        std::fs::write(&cfg, config.to_string()).unwrap();
+        let out = run_check(&cfg);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("credential source"),
+            "{name}: {stderr}"
+        );
+    }
+}
 
-    let out = run_check(&cfg);
-
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("credential source"), "stderr: {stderr}");
+#[test]
+fn exec_check_rejects_duplicate_credentials_in_both_modes() {
+    let dir = tmpdir("duplicate-credentials");
+    let config = dir.join("exec.json");
+    let mut value = serde_json::json!({
+        "mode": "credentials", "credential_keys": ["DB", "DB"]
+    });
+    for sockets in [false, true] {
+        if sockets {
+            value["secrets_dir"] = serde_json::json!("/run/secrets");
+            value["sockets"] = serde_json::json!({
+                "DB": {"path": "/run/db.sock", "protocol": "raw", "server_uid": 0}
+            });
+        }
+        std::fs::write(&config, value.to_string()).unwrap();
+        let out = run_check(&config);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("duplicate credential key"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -400,6 +454,54 @@ fn docs_exec_schema_covers_config_and_socket_fields() {
         .pointer(socket_ref)
         .expect("socket schema must exist");
     assert_schema_fields::<CredentialSocket>(socket_schema, &["path", "protocol", "server_uid"]);
+    let protocols = &socket_schema["properties"]["protocol"]["enum"];
+    assert_eq!(protocols, &serde_json::json!(["raw", "framed"]));
+    for protocol in protocols.as_array().unwrap() {
+        assert!(
+            serde_json::from_value::<CredentialSocket>(serde_json::json!({
+                "path": "/run/cred.sock", "server_uid": 0, "protocol": protocol
+            }))
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn docs_exec_schema_covers_key_source_variants() {
+    let schema: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture("docs/schema/exec.schema.json")).unwrap())
+            .unwrap();
+    let branches = schema["$defs"]["key_source"]["oneOf"].as_array().unwrap();
+    let examples = [
+        serde_json::json!({"credential": "keys"}),
+        serde_json::json!({"file": "/run/private/.env.keys"}),
+        serde_json::json!({"keychain": "postmaster"}),
+        serde_json::json!("environment"),
+    ];
+    assert_eq!(branches.len(), examples.len());
+    for example in examples {
+        let expected = match serde_json::from_value::<KeySourceSpec>(example).unwrap() {
+            KeySourceSpec::Credential(_) => "credential",
+            KeySourceSpec::File(_) => "file",
+            KeySourceSpec::Keychain(_) => "keychain",
+            KeySourceSpec::Environment => "environment",
+        };
+        assert_eq!(
+            branches
+                .iter()
+                .filter(|branch| {
+                    if expected == "environment" {
+                        branch["const"] == expected
+                    } else {
+                        branch["required"] == serde_json::json!([expected])
+                            && branch["properties"].get(expected).is_some()
+                    }
+                })
+                .count(),
+            1,
+            "{expected}"
+        );
+    }
 }
 
 #[test]
@@ -431,6 +533,11 @@ fn docs_exec_schema_preserves_mode_constraints() {
             .any(|field| field == "secrets_dir"),
         "files mode must require secrets_dir"
     );
+    assert!(
+        files_mode["then"]["properties"]
+            .get("watchdog_socket")
+            .is_none()
+    );
 
     let only_null = serde_json::json!({"const": null});
     let env = rules
@@ -453,6 +560,11 @@ fn docs_exec_schema_preserves_mode_constraints() {
     assert_eq!(
         credentials["then"]["then"]["properties"]["watchdog_socket"], only_null,
         "systemd credentials must forbid a configured watchdog"
+    );
+    assert!(
+        credentials["then"]["properties"]
+            .get("watchdog_socket")
+            .is_none()
     );
 }
 

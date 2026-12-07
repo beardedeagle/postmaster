@@ -5,8 +5,8 @@
 //! all validation functions that check config shape without touching
 //! local secret material or the host filesystem.
 
-use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -167,7 +167,7 @@ fn validate_mode_required_fields(cfg: &ExecConfig) -> Result<(), String> {
             if cfg.credential_keys.is_empty() {
                 return Err("credentials mode requires credential_keys".into());
             }
-            validate_ident_list("credential_keys", &cfg.credential_keys)?;
+            validate_credential_keys(&cfg.credential_keys)?;
             if !cfg.sockets.is_empty() {
                 if cfg.secrets_dir.is_none() {
                     return Err("credentials(fetch) mode requires secrets_dir".into());
@@ -345,19 +345,36 @@ pub(crate) fn validate_key_file_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Check that a credential source names a literal file in the credential directory.
+///
+/// # Errors
+///
+/// Returns an error for NUL bytes, separators, or a non-file component.
 pub(crate) fn validate_credential_source_name(name: &str) -> Result<(), String> {
     if name.contains('\0') {
         return Err(format!(
             "credential source {name:?}: contains NUL byte (not a valid path component)"
         ));
     }
-    let mut components = Path::new(name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(format!(
+    if name.contains('/') || matches!(name, "" | "." | "..") {
+        return Err(format!(
             "credential source {name:?}: must be a single relative path component"
-        )),
+        ));
     }
+    Ok(())
+}
+
+fn validate_credential_keys(keys: &[String]) -> Result<(), String> {
+    validate_ident_list("credential_keys", keys)?;
+    let mut seen = HashSet::with_capacity(keys.len());
+    for key in keys {
+        if !seen.insert(key) {
+            return Err(format!(
+                "credential_keys entry {key:?}: duplicate credential key"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_ident_list(field: &str, keys: &[String]) -> Result<(), String> {
@@ -383,6 +400,17 @@ fn default_true() -> bool {
 /// Tests for exec config parsing and validation.
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_keys_require_distinct_identifiers() {
+        assert!(validate_credential_keys(&["DB_URL".into()]).is_ok());
+        for bad in ["../evil", "/abs", "a/b", "", "A B"] {
+            let err = validate_credential_keys(&[bad.into()]).unwrap_err();
+            assert!(err.contains("identifier"), "key {bad:?}: {err}");
+        }
+        let err = validate_credential_keys(&["DB_URL".into(), "DB_URL".into()]).unwrap_err();
+        assert!(err.contains("duplicate credential key"), "{err}");
+    }
 
     #[test]
     fn credential_socket_requires_path_protocol_and_server_identity() {

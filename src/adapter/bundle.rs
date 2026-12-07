@@ -83,7 +83,11 @@ pub enum Encoding {
 /// name are rejected during decryption.
 const SUITE: &str = "ecies-secp256k1-hkdf-sha256-aes-256-gcm-entry-aad";
 
-/// Parse a bundle JSON file, rejecting invalid metadata and reserved key names.
+/// Parse a bundle JSON file with at least one encrypted entry.
+///
+/// # Errors
+///
+/// Rejects malformed bundles, unsupported metadata, and invalid or reserved entry names.
 pub fn parse_bundle(raw: &[u8], path: &Path) -> Result<Bundle, String> {
     let bundle: Bundle =
         serde_json::from_slice(raw).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -106,6 +110,12 @@ pub fn parse_bundle(raw: &[u8], path: &Path) -> Result<Bundle, String> {
             "{}: unsupported suite {:?} (expected {SUITE})",
             path.display(),
             bundle.suite
+        ));
+    }
+    if bundle.entries.is_empty() {
+        return Err(format!(
+            "{}: bundle must contain at least one entry",
+            path.display()
         ));
     }
     for name in bundle.entries.keys() {
@@ -279,6 +289,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("unsupported suite"), "{err}");
+    }
+
+    #[test]
+    fn parse_bundle_rejects_empty_entries() {
+        let raw = serde_json::json!({
+            "format": "postmaster.bundle",
+            "version": 1,
+            "suite": SUITE,
+            "recipients": [],
+            "entries": {}
+        });
+        let err = parse_bundle(raw.to_string().as_bytes(), Path::new("/test")).unwrap_err();
+        assert!(err.contains("at least one entry"), "{err}");
     }
 
     #[test]

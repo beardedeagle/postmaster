@@ -1,4 +1,4 @@
-"""Check the exec schema's key-file, identifier, and socket-path rules."""
+"""Check key sources, identifiers, and storage paths in the exec schema."""
 
 import json
 import re
@@ -50,6 +50,7 @@ identifier_cases = [
     ("9KEY", False),
     ("KEY-", False),
     ("KEY NAME", False),
+    ("KEY\n", False),
     ("Démo", False),
     ("DOTENV_PRIVATE_KEY", False),
     ("DOTENV_PRIVATE_KEY_PRODUCTION", False),
@@ -73,6 +74,8 @@ credential_cases = [
     (".", False),
     ("..", False),
     ("dir/keys", False),
+    ("keys/", False),
+    ("keys/.", False),
     ("keys\0file", False),
 ]
 for credential, expected in credential_cases:
@@ -108,3 +111,39 @@ for path, expected in socket_cases:
         raise AssertionError(f"Unexpected schema result for watchdog socket path {path!r}")
 
 print(f"Exec schema: {len(socket_cases)} watchdog socket path cases pass")
+
+properties = schema["properties"]
+if properties["credential_keys"].get("uniqueItems") is not True:
+    raise AssertionError("Credential keys must be distinct")
+
+storage = next(
+    rule for rule in schema["allOf"]
+    if rule["if"]["properties"].get("watchdog_socket") == {"type": "string"}
+)
+if "watchdog_socket" not in storage["if"]["required"]:
+    raise AssertionError("Only a configured watchdog requires absolute storage paths")
+if "secrets_dir" not in storage["then"]["required"]:
+    raise AssertionError("A watchdog requires secrets_dir")
+secrets_dir = storage["then"]["properties"]["secrets_dir"]
+absolute_storage = re.compile(secrets_dir["pattern"])
+storage_cases = [("/run/secrets", True), ("relative", False), ("", False), (None, False)]
+for path, expected in storage_cases:
+    allowed = secrets_dir["type"] == "string" and isinstance(path, str) and bool(
+        absolute_storage.search(path)
+    )
+    if allowed != expected:
+        raise AssertionError(f"Unexpected watchdog storage path result for {path!r}")
+
+ramdisk = properties["verify_ramdisk"]
+if set(ramdisk["type"]) != {"string", "null"}:
+    raise AssertionError("verify_ramdisk must accept a path or null")
+
+socket_ref = properties["sockets"]["additionalProperties"]["$ref"]
+socket_path = schema["$defs"][socket_ref.removeprefix("#/$defs/")]["properties"]["path"]
+credential_paths = [("db.sock", True), ("/run/db.sock", True), ("", False)]
+for path, expected in credential_paths:
+    allowed = socket_path["type"] == "string" and len(path) >= socket_path["minLength"]
+    if allowed != expected:
+        raise AssertionError(f"Unexpected credential socket path result for {path!r}")
+
+print(f"Exec schema: {len(storage_cases) + len(credential_paths)} storage path cases pass")

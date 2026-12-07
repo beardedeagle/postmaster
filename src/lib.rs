@@ -87,7 +87,7 @@ pub fn main() -> std::process::ExitCode {
                 None | Some("help") => config::HELP_TOP,
                 Some(unknown) => {
                     eprintln!("error: unknown subcommand `{unknown}` for help");
-                    eprintln!("\nAvailable subcommands: exec, fetch, setup, cleanup");
+                    eprintln!("\nAvailable subcommands: exec, fetch, setup, cleanup, watchdog");
                     return std::process::ExitCode::FAILURE;
                 }
             };

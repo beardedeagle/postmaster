@@ -52,6 +52,7 @@ pub enum SocketProtocol {
 /// rejected — same strictness as `Config`.
 pub struct Entry {
     /// Dotenv input containing encrypted values, plaintext entries, or both.
+    /// Relative paths resolve against the daemon's working directory.
     pub env_file: PathBuf,
     /// Which key inside it to serve.
     pub key: String,
@@ -189,13 +190,23 @@ fn option_value(
     }
 }
 
+fn help_invocation(topic: Option<&str>, trailing: Option<OsString>) -> Result<Invocation, String> {
+    if trailing.is_some() {
+        return Err("error: --help does not take arguments".into());
+    }
+    Ok(Invocation::Help(topic.map(str::to_owned)))
+}
+
 /// Parse Unix paths and child arguments without requiring valid UTF-8.
 pub fn parse_args() -> Result<Invocation, String> {
     parse_args_from(std::env::args_os().skip(1))
 }
 
-/// Parse command-line arguments from a provided iterator. Kept simple
-/// with no external dependencies (no clap).
+/// Parse command-line arguments, preserving Unix paths and application arguments.
+///
+/// # Errors
+///
+/// Returns an error for unknown options, invalid arguments, or missing required fields.
 pub fn parse_args_from(
     args: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> Result<Invocation, String> {
@@ -204,7 +215,7 @@ pub fn parse_args_from(
     // No args: print help and fail
     if it.peek().is_none() {
         return Err(format!(
-            "{HELP_TOP}\n\nerror: no subcommand or --config provided"
+            "error: no subcommand or --config provided\n\n{HELP_TOP}"
         ));
     }
 
@@ -212,10 +223,7 @@ pub fn parse_args_from(
         // Global flags that work before any subcommand
         "--help" | "-h" => {
             it.next();
-            if it.next().is_some() {
-                return Err("error: --help does not take arguments".into());
-            }
-            Ok(Invocation::Help(None))
+            help_invocation(None, it.next())
         }
         "--version" | "-V" => {
             it.next();
@@ -247,7 +255,7 @@ pub fn parse_args_from(
             let mut server_uid = None;
             while let Some(arg) = it.next() {
                 match arg.to_str() {
-                    Some("--help" | "-h") => return Ok(Invocation::Help(Some("fetch".into()))),
+                    Some("--help" | "-h") => return help_invocation(Some("fetch"), it.next()),
                     Some("--protocol") => {
                         let value = option_value(&mut it, "--protocol", protocol.is_some())?;
                         protocol = Some(match value.to_str() {
@@ -274,6 +282,12 @@ pub fn parse_args_from(
                             return Err("error: fetch takes exactly one socket path".into());
                         }
                         break;
+                    }
+                    _ if arg.as_encoded_bytes().starts_with(b"--") => {
+                        return Err(format!(
+                            "error: fetch: unknown option `{}`\n\n{HELP_FETCH}",
+                            arg.to_string_lossy()
+                        ));
                     }
                     _ if path.is_none() => path = Some(PathBuf::from(arg)),
                     _ => {
@@ -310,7 +324,7 @@ pub fn parse_args_from(
                     }
                     "--check" => check = true,
                     "--verify-keys" => verify_keys = true,
-                    "--help" | "-h" => return Ok(Invocation::Help(Some("exec".into()))),
+                    "--help" | "-h" => return help_invocation(Some("exec"), it.next()),
                     "--" => {
                         argv = it.collect();
                         break;
@@ -368,7 +382,7 @@ pub fn parse_args_from(
                             keys_dir.is_some(),
                         )?));
                     }
-                    "--help" | "-h" => return Ok(Invocation::Help(Some("setup".into()))),
+                    "--help" | "-h" => return help_invocation(Some("setup"), it.next()),
                     _ => {
                         return Err(format!(
                             "error: setup: unknown option `{}`\n\n{HELP_SETUP}",
@@ -406,7 +420,7 @@ pub fn parse_args_from(
                             config.is_some(),
                         )?));
                     }
-                    "--help" | "-h" => return Ok(Invocation::Help(Some(command.into()))),
+                    "--help" | "-h" => return help_invocation(Some(command), it.next()),
                     _ => {
                         return Err(format!(
                             "error: {command}: unknown option `{}`\n\n{help}",
@@ -791,6 +805,29 @@ mod tests {
         assert!(matches!(
             parse(&["fetch", "/run/pm/s.sock"]),
             Ok(Invocation::Fetch { path, .. }) if &*path == std::path::Path::new("/run/pm/s.sock")
+        ));
+    }
+
+    #[test]
+    fn help_rejects_trailing_arguments() {
+        for command in ["exec", "fetch", "setup", "cleanup", "watchdog"] {
+            for flag in ["--help", "-h"] {
+                let error = parse(&[command, flag, "extra"]).unwrap_err();
+                assert!(error.contains("does not take arguments"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_distinguishes_unknown_flags_from_literal_paths() {
+        assert!(
+            parse(&["fetch", "--unknown"])
+                .unwrap_err()
+                .contains("unknown option")
+        );
+        assert!(matches!(
+            parse(&["fetch", "--", "--unknown"]),
+            Ok(Invocation::Fetch { path, .. }) if path == std::path::Path::new("--unknown")
         ));
     }
 
