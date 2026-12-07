@@ -3,6 +3,7 @@
 //! refusal, which the unit tests only exercise in-process.
 
 use sha2::Digest as _;
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ impl Drop for KillOnDrop {
 /// early with the daemon's stderr if the process exits first.
 fn wait_for_socket(
     daemon: &mut std::process::Child,
-    sock: &std::path::Path,
+    sock: &Path,
     timeout: Duration,
 ) -> Result<(), String> {
     use std::io::Read as _;
@@ -78,7 +79,7 @@ fn daemon_serves_a_pinned_framed_binary_roundtrip() {
     daemon_roundtrip("022", None, "framed");
 }
 
-fn fetch_command(sock: &std::path::Path, protocol: &str) -> Command {
+fn fetch_command(sock: &Path, protocol: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
     command.arg("fetch").arg(sock);
     if protocol == "framed" {
@@ -90,7 +91,7 @@ fn fetch_command(sock: &std::path::Path, protocol: &str) -> Command {
 }
 
 fn daemon_roundtrip(mask: &str, peer_user: Option<&str>, protocol: &str) {
-    let d = common::tmpdir("daemon");
+    let d = common::temp_dir::TestDir::new_in("daemon", Path::new("/tmp"));
     let value = if protocol == "framed" {
         "postgres://real\0roundtrip"
     } else {
@@ -107,15 +108,15 @@ fn daemon_roundtrip(mask: &str, peer_user: Option<&str>, protocol: &str) {
     );
     let hash = hex::encode(sha2::Sha256::digest(std::fs::read(&env).unwrap()));
     let keys = common::write_keys_file(&d, "PRODUCTION", &[common::TEST_SK_HEX]);
-    // Bound directly under the tmpdir: unix socket paths are length-capped
-    // (104 bytes on darwin), and the tmpdir path is already long.
+    // Keep the socket path short enough for Darwin's sockaddr_un.
     let sock = d.join("DB_URL.sock");
+    let socket_name = sock.to_str().expect("daemon fixture path must be UTF-8");
     let cfg = d.join("daemon.json");
     std::fs::write(
         &cfg,
         serde_json::json!({
             "keys": {"file": keys},
-            "credentials": {sock.to_str().unwrap(): {
+            "credentials": {socket_name: {
                 "env_file": env,
                 "key": "DB_URL",
                 "peer_user": peer_user,
@@ -195,6 +196,78 @@ fn daemon_roundtrip(mask: &str, peer_user: Option<&str>, protocol: &str) {
     let restored = fetch_command(&sock, protocol).output().unwrap();
     assert!(restored.status.success());
     assert_eq!(restored.stdout, value.as_bytes());
+}
+
+#[test]
+fn daemon_bind_refuses_to_replace_a_regular_file() {
+    let dir = common::temp_dir::TestDir::new_in("bind-target", Path::new("/tmp"));
+    let keys = common::write_keys_file(&dir, "", &[common::TEST_SK_HEX]);
+    let env = common::write_env_file(&dir, ".env", &["LABEL=fixture".into()]);
+    let hash = hex::encode(sha2::Sha256::digest(std::fs::read(&env).unwrap()));
+    let sock = dir.join("label.sock");
+    let name = sock.to_str().expect("daemon fixture path must be UTF-8");
+    let config = dir.join("daemon.json");
+    std::fs::write(&sock, b"keep this file").unwrap();
+    std::fs::write(
+        &config,
+        serde_json::json!({
+            "keys": {"file": keys},
+            "credentials": {name: {"key": "LABEL", "env_file": env, "env_file_sha256": [hash]}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
+    command.args(["--bind", "--config"]).arg(&config);
+    let out = common::bounded_output(command);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("refusing to replace a non-socket"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&sock).unwrap(), b"keep this file");
+}
+
+#[test]
+fn daemon_refuses_invalid_startup_configuration() {
+    let dir = common::temp_dir::TestDir::new_in("daemon-config", Path::new("/tmp"));
+    let socket = dir.join("label.sock");
+    let name = socket.to_str().expect("daemon fixture path must be UTF-8");
+    let config = dir.join("daemon.json");
+    let entry = serde_json::json!({"key": "LABEL", "env_file": ".env", "env_file_sha256": []});
+    for (keys, credentials, expected) in [
+        (
+            serde_json::json!({"file": dir.join("unused.keys")}),
+            serde_json::json!({}),
+            "config maps no credentials",
+        ),
+        (
+            serde_json::json!({"file": "/nix/store/example/keys"}),
+            serde_json::json!({name: entry}),
+            "refusing plaintext private keys from the world-readable Nix store",
+        ),
+        (
+            serde_json::json!({"credential": "../keys"}),
+            serde_json::json!({name: entry}),
+            "must be a single relative path component",
+        ),
+    ] {
+        std::fs::write(
+            &config,
+            serde_json::json!({"keys": keys, "credentials": credentials}).to_string(),
+        )
+        .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
+        command.args(["--bind", "--config"]).arg(&config);
+        let out = common::bounded_output(command);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(!socket.exists());
+    }
 }
 
 #[test]

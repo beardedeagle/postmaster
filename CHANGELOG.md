@@ -36,8 +36,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   wait for input, and prompt failures restore settings before returning errors.
   Setup reads input directly into zeroizing buffers without a global stdin
   read-ahead buffer and preserves queued confirmation and secret values.
-  Forced key-file replacement verifies inode
-  identity and ownership before publishing a fresh owner-only file.
+  Setup publishes complete key files with owner-only permissions and reclaims
+  verified staging left by an interrupted setup. Forced replacement checks
+  that the original inode still occupies the destination before publishing.
 - Authorizes daemon dotenv files against trusted `env_file_sha256` hashes
   before parsing or decryption, at startup and on every fetch. Multiple hashes
   support staged rotation without changing the dotenvx ciphertext format.
@@ -46,8 +47,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closed when unavailable or invalid.
 - Checks directory ancestry and opens private key files relative to their
   pinned parent. Rejects final-component symlinks and private key paths in
-  the Nix store. Local key files require effective-user ownership and
-  owner-only permissions. On Linux, a root-owned systemd credential may
+  the Nix store. Local key files require effective-user ownership, a single
+  link, and owner-only permissions. On Linux, a root-owned systemd credential may
   grant read-only access to the service UID through a POSIX ACL, with no
   effective access for other users or groups. On macOS, runtime loading
   and setup rechecks reject untrusted read or mutation ACL grants without
@@ -214,8 +215,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a `main`-restricted `github-pages` environment.
 - Keeps Markdown lint rules in `.markdownlint-cli2.jsonc` and excludes
   generated Cargo and mdBook output. Dependency policy checks duplicate
-  crate versions, sources, licenses, and advisories, with a documented
-  allowance for the wasm-gated `syn` duplicate.
+  crate versions, sources, licenses, and advisories.
+- Validates socket ownership domains before self-binding on Linux and macOS.
+  A failed bind restores prior socket entries and directory custody when safe.
 - Exercises daemon startup, socket permissions, and real `fetch`
   roundtrips in binary conformance tests. Regression tests cover read
   limits, symlink refusal, partial-write and launch-failure cleanup, NUL

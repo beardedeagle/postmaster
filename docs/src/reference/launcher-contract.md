@@ -142,12 +142,12 @@ Every field except `mode` has a default, so a minimal config is just
 | `mode` | `"env" \| "files" \| "credentials"` | — (required) | Injection mode; see below. |
 | `keys` | array of key-source specs | `[]` | Ordered list of where to obtain `DOTENV_PRIVATE_KEY*` / `POSTMASTER_KEY` material. Unused in `credentials` mode. |
 | `env_files` | array of paths | `[]` | Encrypted `.env[.<environment>]` files, in precedence order (first file wins unless `overload`). `env`/`files` modes require at least one of `env_files` or `bundle_files` non-empty. |
-| `bundle_files` | array of paths | `[]` | Encrypted `postmaster_bundle` JSON containers, resolved after `env_files`. The first definition wins unless `overload` selects the last; bundle keys use the same identifier rule and injection modes. |
+| `bundle_files` | array of paths | `[]` | Encrypted `postmaster_bundle` JSON containers, each containing at least one entry. Resolved after `env_files`; the first definition wins unless `overload` selects the last. |
 | `strict` | bool | **`true`** | Undecryptable dotenv values abort launch when true and are omitted when false. Bundle authentication failures always abort. |
 | `overload` | bool | `false` | File-derived values override the process environment; later files override earlier ones. |
 | `secrets_dir` | path or `null` | `null` | `files` mode, and `credentials` mode on the socket-fetch path: directory plaintext files are written into. |
 | `passthrough` | array of strings | `[]` | `files` mode only: these keys are *also* exported as real env vars, in addition to their `_FILE` pointer. |
-| `credential_keys` | array of strings | `[]` | `credentials` mode: keys to expose as `$CREDENTIALS_DIRECTORY/<KEY>`. Required (non-empty) for that mode. |
+| `credential_keys` | array of strings | `[]` | `credentials` mode: distinct keys to expose as `$CREDENTIALS_DIRECTORY/<KEY>`. Required (non-empty) for that mode. |
 | `sockets` | map of key → socket descriptor | `{}` | Each descriptor requires `path`, `protocol`, and `server_uid`. Non-empty selects local Unix socket fetching on either OS; empty means systemd already materialized the credentials via `LoadCredential=`. |
 | `verify_ramdisk` | path or `null` | `null` | darwin only: require a RAM-backed HFS mount and a service-owned `secrets_dir` on that device. The verified directory handle is retained for plaintext I/O. |
 | `watchdog_socket` | absolute Unix socket path or `null` | `null` | Opt into independent cleanup for files mode or local credentials fetching. |
@@ -221,6 +221,8 @@ mode rules. The parser also checks that socket mappings match
 **Watchdog-managed directories.** The launcher registers the opened
 directory before resolving or publishing secrets. Enrollment requires an
 absolute `secrets_dir` and, on macOS, an absolute `verify_ramdisk` path.
+Use `postmaster exec --check` on the deployment platform to validate the
+`watchdog_socket` length. The limit is 103 bytes on macOS and 107 on Linux.
 A single owner can publish, and only cleanup authorized for that owner
 can unlink its files.
 The watchdog must arm the monitor before the launcher replaces itself.
@@ -332,13 +334,8 @@ contents. Resource-limit failures abort even with `strict: false`.
   an encrypted file will end up as a shell-visible env-var name or a
   filename component, so this is enforced before any value from that
   file is used at all.
-- `credential_keys` (used only in `credentials` mode, where there is no
-  `resolve_all` pass) is validated against the same `is_ident` rule
-  up front, before any file is written or any socket is fetched
-  (`validate_credential_keys`) — a bad key later in the list (e.g.
-  `"../evil"`, an absolute path, or a name containing `/`) can't leave a
-  partial plaintext write behind, and can't be used to escape
-  `secrets_dir` or forge an arbitrary env-var name.
+- `credential_keys` requires distinct identifiers. The launcher checks the
+  entire list before fetching from sockets or writing plaintext files.
 
 ## Encrypted-value format
 
@@ -487,8 +484,8 @@ process using the same account.
   world-writable ancestors must be sticky. Trusted intermediate aliases
   are allowed, and their targets are checked. The keys file is opened
   relative to its pinned parent with `O_NOFOLLOW`, then checked for
-  regular-file type. A `file` source requires effective-user ownership and
-  owner-only permissions.
+  regular-file type. A `file` source requires a single hard link,
+  effective-user ownership, and owner-only permissions.
   On macOS, setup clears extended ACLs from the keys directory. Runtime
   loading and recheck reject untrusted access grants on the keys file
   without changing its ACL.
@@ -505,7 +502,8 @@ process using the same account.
   `/sbin/mount` and requires the configured mount point to appear as an
   `hfs` filesystem, then runs `hdiutil info` and requires the device's
   `image-path` to start with `ram://` (confirming RAM backing, not a
-  file-backed image). It opens `secrets_dir` without following a
+  file-backed image). The helpers share a two-second deadline and each
+  may return up to 1 MiB of output. It opens `secrets_dir` without following a
   final-component symlink and checks the pinned inode's ownership and
   backing device. The directory must be lexically beneath the mount point
   and use the verified RAM device, so an intermediate symlink cannot

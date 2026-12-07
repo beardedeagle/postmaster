@@ -141,11 +141,13 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
 /// custody. The check does not parse the file.
 #[allow(clippy::print_stderr)]
 fn ensure_keys_file(path: &Path, force: bool, unattended: bool) -> Result<(), String> {
-    use crate::secret_files::replace_file;
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+    use crate::secret_files::{publish_key_file, recover_key_publication};
+    use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
+    use std::os::fd::AsFd as _;
     validate_key_file_path(path)?;
     let dir_fd = super::load::open_key_file_parent(path)?;
     let name = path.file_name().ok_or("keys path requires a filename")?;
+    recover_key_publication(dir_fd.as_fd()).map_err(|e| format!("{}: {e}", path.display()))?;
     let original = match openat(
         &dir_fd,
         name,
@@ -224,43 +226,25 @@ fn ensure_keys_file(path: &Path, force: bool, unattended: bool) -> Result<(), St
         ));
     }
     let contents = input::read_secret("Paste the keys file contents (Ctrl+D to finish):", false)?;
-    if let Some((_fd, original)) = original {
-        let current = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|e| format!("{}: stat: {e}", path.display()))?;
-        if current.st_dev != original.st_dev || current.st_ino != original.st_ino {
-            return Err(format!(
-                "{}: keys file changed while awaiting input",
-                path.display()
-            ));
-        }
-        replace_file(&dir_fd, name, contents.as_bytes())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+    if contents.trim().is_empty() {
+        return Err(format!(
+            "{}: keys file contents must not be empty",
+            path.display()
+        ));
+    }
+    publish_key_file(
+        dir_fd.as_fd(),
+        name,
+        contents.as_bytes(),
+        original.as_ref().map(|(_, stat)| *stat),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    if original.is_some() {
         log(&format!(
             "{}: keys file contents replaced (--force)",
             path.display()
         ));
     } else {
-        let fd = openat(
-            &dir_fd,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .map_err(|e| {
-            format!(
-                "{}: cannot create: {e} (refusing to overwrite or follow a symlink)",
-                path.display()
-            )
-        })?;
-        crate::secret_files::clear_file_acl(&fd)?;
-        rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR)
-            .map_err(|e| format!("{}: chmod: {e}", path.display()))?;
-        let mut file = fs::File::from(fd);
-        use std::io::Write as _;
-        if let Err(e) = file.write_all(contents.as_bytes()) {
-            let _ = rustix::fs::unlinkat(&dir_fd, name, AtFlags::empty());
-            return Err(format!("{}: cannot write: {e}", path.display()));
-        }
         log(&format!("{}: keys file created with 0600", path.display()));
     }
     Ok(())

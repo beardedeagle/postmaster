@@ -11,7 +11,11 @@ pub mod temp_dir;
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -36,6 +40,95 @@ pub fn enc(value: &str) -> String {
 
 pub fn tmpdir(tag: &str) -> temp_dir::TestDir {
     temp_dir::TestDir::new(tag)
+}
+
+/// Collect both pipes under one deadline, even if a descendant holds one open.
+pub fn bounded_output(mut command: Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    match capture_output(&mut child, Instant::now() + Duration::from_secs(5)) {
+        Ok(output) => output,
+        Err(error) => {
+            child.kill().expect("stop child after failed capture");
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while child.try_wait().expect("reap stopped child").is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{error}; stopped child did not exit"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("{error}");
+        }
+    }
+}
+
+pub fn capture_output(child: &mut Child, deadline: Instant) -> io::Result<Output> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    fn nonblocking(pipe: impl AsFd) -> io::Result<()> {
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+        Ok(())
+    }
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if let Some(pipe) = &stdout {
+        nonblocking(pipe)?;
+    }
+    if let Some(pipe) = &stderr {
+        nonblocking(pipe)?;
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    while Instant::now() < deadline {
+        let read_out = drain(&mut stdout, &mut out)?;
+        let read_err = drain(&mut stderr, &mut err)?;
+        if let Some(status) = child.try_wait()?
+            && stdout.is_none()
+            && stderr.is_none()
+        {
+            return Ok(Output {
+                status,
+                stdout: out,
+                stderr: err,
+            });
+        }
+        if !read_out && !read_err {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "command output timed out",
+    ))
+}
+
+fn drain(pipe: &mut Option<impl Read>, collected: &mut Vec<u8>) -> io::Result<bool> {
+    let Some(reader) = pipe else {
+        return Ok(false);
+    };
+    let mut buffer = [0; 8192];
+    match reader.read(&mut buffer) {
+        Ok(0) => *pipe = None,
+        Ok(count) if collected.len() + count <= 1024 * 1024 => {
+            collected.extend_from_slice(&buffer[..count]);
+        }
+        Ok(_) => return Err(io::Error::other("command output exceeds its size limit")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(true)
 }
 
 /// Prefer system tools while retaining tools from the runner's Nix profile or shell.

@@ -93,8 +93,8 @@ docs:
     #!/usr/bin/env bash
     set -euo pipefail
     cp CHANGELOG.md docs/src/changelog.md
+    trap 'rm -f docs/src/changelog.md' EXIT
     mdbook build docs
-    rm -f docs/src/changelog.md
     echo "Documentation built: docs/book/"
 
 docs-serve:

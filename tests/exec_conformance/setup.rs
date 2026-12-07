@@ -96,6 +96,67 @@ fn rotation_rejects_inode_substitution_after_confirmation() {
 }
 
 #[test]
+fn size_limited_first_publication_leaves_no_key_file_or_staging() {
+    let dir = common::tmpdir("setup-write-limit");
+    let setup = setup_command(&dir, false);
+    let input = dir.join("input");
+    std::fs::write(
+        &input,
+        format!(
+            "y\nDOTENV_PRIVATE_KEY={}\n# {}\n",
+            common::TEST_SK_HEX,
+            "x".repeat(4096)
+        ),
+    )
+    .unwrap();
+    let mut limited = Command::new("/bin/sh");
+    // A write past this limit would terminate the process with SIGXFSZ.
+    limited
+        .args([
+            "-c",
+            "ulimit -c 0 && ulimit -f 1 && exec \"$@\"",
+            "postmaster-test",
+        ])
+        .arg(setup.get_program())
+        .args(setup.get_args())
+        .stdin(std::fs::File::open(input).unwrap());
+    let output = common::bounded_output(limited);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("file-size limit"));
+    assert!(!dir.join(".env.keys").exists());
+    assert!(std::fs::read_dir(&*dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".postmaster-")
+    }));
+}
+
+#[test]
+fn first_publication_preserves_a_file_created_while_awaiting_input() {
+    let dir = common::tmpdir("setup-create-collision");
+    let key = dir.join(".env.keys");
+    let mut pty = pty::TestPty::new();
+    pty.spawn(&mut setup_command(&dir, false));
+    pty.expect("[y/N]");
+    pty.send(b"y\n");
+    pty.expect("Paste the keys file contents");
+    std::fs::write(&key, b"existing contents").unwrap();
+    pty.send(format!("DOTENV_PRIVATE_KEY={}\n", common::TEST_SK_HEX).as_bytes());
+    pty.send(&[4]);
+    assert!(!pty.wait().success());
+    assert_eq!(std::fs::read(&key).unwrap(), b"existing contents");
+    assert!(std::fs::read_dir(&*dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".postmaster-")
+    }));
+}
+
+#[test]
 fn partial_noncanonical_input_does_not_delay_terminal_restoration() {
     use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
     let dir = common::tmpdir("raw-input");

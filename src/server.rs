@@ -602,268 +602,1108 @@ pub fn keys_path(source: &KeysSource) -> Result<PathBuf, String> {
     }
 }
 
-/// RAII guard that sets the process umask so a bound unix socket is born
-/// with `mode` (sockets are created `0777 & ~umask`) and restores the
-/// prior mask on drop. Used only during single-threaded socket setup.
-#[derive(Debug)]
-struct UmaskGuard(rustix::fs::Mode);
-
-impl UmaskGuard {
-    fn around_bind(mode: rustix::fs::Mode) -> Self {
-        let mask = !mode & rustix::fs::Mode::from_bits_truncate(0o777);
-        Self(rustix::process::umask(mask))
-    }
-}
-
-impl Drop for UmaskGuard {
-    fn drop(&mut self) {
-        rustix::process::umask(self.0);
-    }
-}
-
-struct SocketDomain {
-    parent: PathBuf,
-    traversed: std::collections::HashSet<PathBuf>,
-    uid: u32,
-}
-
-/// Resolve aliases while retaining each directory traversed by the consumer's pathname.
-fn socket_domain(path: &Path, uid: u32) -> Result<SocketDomain, String> {
-    let mut resolved = PathBuf::new();
-    let mut traversed = std::collections::HashSet::new();
-    for part in path
-        .parent()
-        .ok_or("socket requires a parent directory")?
-        .components()
-    {
-        if part == std::path::Component::ParentDir {
-            resolved.pop();
-            continue;
-        }
-        resolved.push(part);
-        match fs::canonicalize(&resolved) {
-            Ok(path) => resolved = path,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: socket parent: {e}", path.display())),
-        }
-        traversed.extend(resolved.ancestors().map(Path::to_path_buf));
-    }
-    Ok(SocketDomain {
-        parent: resolved,
-        traversed,
-        uid,
-    })
-}
-
-/// Reject ownership domains where one consumer could replace another's sockets.
-fn validate_socket_domains(
-    cfg: &Config,
-    peer_uids: &std::collections::HashMap<PathBuf, Option<u32>>,
-    euid: u32,
-) -> Result<(), String> {
-    let mut domains: Vec<SocketDomain> = Vec::new();
-    for path in cfg.credentials.keys() {
-        let uid = if euid == 0 {
-            peer_uids.get(path).copied().flatten().unwrap_or(0)
-        } else {
-            euid
-        };
-        let domain = socket_domain(path, uid)?;
-        for other in &domains {
-            let same = domain.parent == other.parent;
-            let controlled = other.uid != 0 && domain.traversed.contains(&other.parent)
-                || uid != 0 && other.traversed.contains(&domain.parent);
-            if uid != other.uid && (same || controlled) {
-                return Err(format!(
-                    "{} and {}: socket parents have conflicting ownership domains",
-                    domain.parent.display(),
-                    other.parent.display()
-                ));
-            }
-        }
-        domains.push(domain);
-    }
-    Ok(())
-}
-
-fn open_socket_parent(parent: &Path, peer_uid: Option<u32>) -> Result<OwnedFd, String> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-    use std::collections::VecDeque;
+mod binding {
+    use super::{OwnedFd, Path, PathBuf, UnixListener, log};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStringExt as _;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    if !parent.is_absolute() {
-        return Err(format!(
-            "{}: socket parent must be absolute",
-            parent.display()
-        ));
+    use std::os::unix::net::SocketAddr;
+
+    use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, Uid};
+    use rustix::io::Errno;
+
+    /// Set exact creation permissions and restore the prior umask on drop.
+    /// Used only during single-threaded socket setup.
+    #[derive(Debug)]
+    struct UmaskGuard(Mode);
+
+    impl UmaskGuard {
+        fn for_mode(mode: Mode) -> Self {
+            let mask = !mode & Mode::from_bits_truncate(0o777);
+            Self(rustix::process::umask(mask))
+        }
     }
-    let euid = rustix::process::geteuid().as_raw();
-    let mut dir = rustix::fs::open("/", flags, Mode::empty())
-        .map_err(|e| format!("/: socket parent: {e}"))?;
-    let mut parts: VecDeque<_> = parent
-        .components()
-        .map(|part| part.as_os_str().to_owned())
-        .collect();
-    let mut links = 0;
-    while let Some(part) = parts.pop_front() {
-        let stat = rustix::fs::fstat(&dir).map_err(|e| format!("socket parent: {e}"))?;
-        if stat.st_uid != 0 && stat.st_uid != euid && Some(stat.st_uid) != peer_uid {
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            rustix::process::umask(self.0);
+        }
+    }
+
+    const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    pub(super) struct SocketDomain {
+        parent: PathBuf,
+        traversed: Vec<(PathBuf, Option<Stat>)>,
+        uid: u32,
+    }
+
+    fn same_inode(a: &Stat, b: &Stat) -> bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    pub(super) fn socket_dir_stat(
+        fd: &OwnedFd,
+        path: &Path,
+        uid: Option<u32>,
+    ) -> Result<Stat, String> {
+        let stat = rfs::fstat(fd)
+            .map_err(|e| format!("{}: stat socket directory: {e}", path.display()))?;
+        if stat.st_uid != 0
+            && stat.st_uid != rustix::process::geteuid().as_raw()
+            && Some(stat.st_uid) != uid
+        {
             return Err(format!(
                 "{}: socket ancestor is owned by an untrusted user",
-                parent.display()
+                path.display()
             ));
         }
         if stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0 {
             return Err(format!(
                 "{}: socket ancestor permits untrusted replacement",
+                path.display()
+            ));
+        }
+        crate::secret_files::validate_directory_acl(fd)?;
+        Ok(stat)
+    }
+
+    /// Use virtual directories during planning so a trusted alias into a missing
+    /// subtree resolves the same way before and after directory creation.
+    fn walk_socket_parent(
+        parent: &Path,
+        mut visit: impl FnMut(
+            &Path,
+            Option<&OwnedFd>,
+            &OsStr,
+            Option<OwnedFd>,
+        ) -> Result<Option<OwnedFd>, String>,
+    ) -> Result<(PathBuf, Option<OwnedFd>), String> {
+        let root = Path::new("/");
+        if !parent.is_absolute() {
+            return Err(format!(
+                "{}: socket parent must be absolute",
                 parent.display()
             ));
         }
-        crate::secret_files::validate_directory_acl(&dir)?;
-        if part == "/" {
-            dir = rustix::fs::open("/", flags, Mode::empty())
-                .map_err(|e| format!("/: socket parent: {e}"))?;
-            continue;
-        }
-        let opened = match rustix::fs::openat(&dir, &part, flags, Mode::empty()) {
-            Err(rustix::io::Errno::NOENT) => {
-                match rustix::fs::mkdirat(&dir, &part, Mode::from_bits_truncate(0o700)) {
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                    Err(e) => {
-                        return Err(format!("{}: create socket parent: {e}", parent.display()));
+        let euid = rustix::process::geteuid().as_raw();
+        let fd = rfs::open(root, DIRECTORY_FLAGS, Mode::empty())
+            .map_err(|e| format!("/: socket parent: {e}"))?;
+        let mut resolved = root.to_path_buf();
+        let mut dirs = vec![visit(root, None, root.as_os_str(), Some(fd))?];
+        let mut parts: VecDeque<_> = parent
+            .components()
+            .skip(1)
+            .map(|part| part.as_os_str().to_owned())
+            .collect();
+        let mut links = 0;
+        while let Some(part) = parts.pop_front() {
+            let current = dirs.last().and_then(Option::as_ref);
+            if part == "/" {
+                dirs.truncate(1);
+                resolved = root.to_path_buf();
+                continue;
+            }
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                if dirs.len() > 1 {
+                    if let (Some(dir), Some(previous)) = (current, dirs[dirs.len() - 2].as_ref()) {
+                        let actual = rfs::statat(dir, "..", AtFlags::SYMLINK_NOFOLLOW)
+                            .map_err(|e| format!("{}: socket parent: {e}", parent.display()))?;
+                        let pinned = rfs::fstat(previous)
+                            .map_err(|e| format!("{}: socket parent: {e}", parent.display()))?;
+                        if !same_inode(&actual, &pinned) {
+                            return Err(format!("{}: socket ancestry changed", parent.display()));
+                        }
+                    }
+                    dirs.pop();
+                    resolved.pop();
+                }
+                continue;
+            }
+            let opened = if let Some(dir) = current {
+                match rfs::openat(dir, &part, DIRECTORY_FLAGS, Mode::empty()) {
+                    Ok(fd) => Some(fd),
+                    Err(Errno::NOENT) => None,
+                    Err(error) => {
+                        let link = rfs::statat(dir, &part, AtFlags::SYMLINK_NOFOLLOW)
+                            .map_err(|e| format!("{}: socket parent: {e}", parent.display()))?;
+                        let owner = rfs::fstat(dir)
+                            .map_err(|e| format!("{}: socket parent: {e}", parent.display()))?
+                            .st_uid;
+                        if !FileType::from_raw_mode(link.st_mode).is_symlink()
+                            || parts.is_empty()
+                            || (owner != 0 && owner != euid)
+                            || (link.st_uid != 0 && link.st_uid != euid)
+                        {
+                            return Err(format!(
+                                "{}: socket parent: {error} (refusing an untrusted symlink)",
+                                parent.display()
+                            ));
+                        }
+                        links += 1;
+                        if links > 40 {
+                            return Err(format!(
+                                "{}: too many socket-parent symlinks",
+                                parent.display()
+                            ));
+                        }
+                        let target = rfs::readlinkat(dir, &part, Vec::new()).map_err(|e| {
+                            format!("{}: socket parent link: {e}", parent.display())
+                        })?;
+                        let target = PathBuf::from(OsString::from_vec(target.into_bytes()));
+                        for component in target.components().rev() {
+                            parts.push_front(component.as_os_str().to_owned());
+                        }
+                        continue;
                     }
                 }
-                rustix::fs::openat(&dir, &part, flags, Mode::empty())
-            }
-            result => result,
-        };
-        match opened {
-            Ok(next) => dir = next,
-            Err(error) => {
-                let link = rustix::fs::statat(&dir, &part, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|e| format!("{}: socket parent: {e}", parent.display()))?;
-                if FileType::from_raw_mode(link.st_mode) != FileType::Symlink
-                    || parts.is_empty()
-                    || (stat.st_uid != 0 && stat.st_uid != euid)
-                    || (link.st_uid != 0 && link.st_uid != euid)
-                {
-                    return Err(format!(
-                        "{}: socket parent: {error} (refusing an untrusted symlink)",
-                        parent.display()
-                    ));
+            } else {
+                None
+            };
+            resolved.push(&part);
+            dirs.push(visit(&resolved, current, &part, opened)?);
+        }
+        Ok((resolved, dirs.pop().flatten()))
+    }
+
+    pub(super) fn socket_domain(
+        parent: &Path,
+        uid: u32,
+        inspect: impl Fn(&OwnedFd, &Path) -> Result<Stat, String>,
+    ) -> Result<SocketDomain, String> {
+        let mut traversed = Vec::new();
+        let (parent, _) = walk_socket_parent(parent, |path, _, _, fd| {
+            let stat = fd.as_ref().map(|fd| inspect(fd, path)).transpose()?;
+            traversed.push((path.to_path_buf(), stat));
+            Ok(fd)
+        })?;
+        Ok(SocketDomain {
+            parent,
+            traversed,
+            uid,
+        })
+    }
+
+    pub(super) fn check_socket_domains(domains: &[SocketDomain]) -> Result<(), String> {
+        if let Some(first) = domains.first()
+            && domains.iter().all(|domain| domain.uid == first.uid)
+        {
+            return Ok(());
+        }
+        let identity = |stat: &Stat| (stat.st_dev, stat.st_ino);
+        let indexed: Vec<_> = domains
+            .iter()
+            .map(|domain| {
+                let paths: HashSet<_> = domain.traversed.iter().map(|(path, _)| path).collect();
+                let inodes: HashSet<_> = domain
+                    .traversed
+                    .iter()
+                    .filter_map(|(_, stat)| stat.as_ref().map(identity))
+                    .collect();
+                (domain, domain.parent_stat().map(identity), paths, inodes)
+            })
+            .collect();
+        for (i, (domain, parent, paths, inodes)) in indexed.iter().enumerate() {
+            for (other, other_parent, other_paths, other_inodes) in &indexed[..i] {
+                if domain.uid == other.uid {
+                    continue;
                 }
-                links += 1;
-                if links > 40 {
+                let same =
+                    domain.parent == other.parent || parent.is_some() && parent == other_parent;
+                let controlled = other.uid != 0
+                    && (paths.contains(&other.parent)
+                        || other_parent.is_some_and(|inode| inodes.contains(&inode)))
+                    || domain.uid != 0
+                        && (other_paths.contains(&domain.parent)
+                            || parent.is_some_and(|inode| other_inodes.contains(&inode)));
+                if same || controlled {
                     return Err(format!(
-                        "{}: too many socket-parent symlinks",
-                        parent.display()
+                        "{} and {}: socket parents have conflicting ownership domains",
+                        domain.parent.display(),
+                        other.parent.display()
                     ));
-                }
-                let target = rustix::fs::readlinkat(&dir, &part, Vec::new())
-                    .map_err(|e| format!("{}: socket parent link: {e}", parent.display()))?;
-                let target = PathBuf::from(std::ffi::OsString::from_vec(target.into_bytes()));
-                for component in target.components().rev() {
-                    parts.push_front(component.as_os_str().to_owned());
                 }
             }
         }
+        Ok(())
     }
-    let stat = rustix::fs::fstat(&dir).map_err(|e| format!("socket parent: {e}"))?;
-    if stat.st_uid != 0 && stat.st_uid != euid && Some(stat.st_uid) != peer_uid {
-        return Err(format!(
-            "{}: socket parent is owned by an untrusted user",
-            parent.display()
-        ));
+
+    impl SocketDomain {
+        fn parent_stat(&self) -> Option<&Stat> {
+            self.traversed
+                .iter()
+                .rev()
+                .find(|(path, _)| *path == self.parent)
+                .and_then(|(_, stat)| stat.as_ref())
+        }
     }
-    if stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0 {
-        return Err(format!(
-            "{}: socket parent permits untrusted replacement",
-            parent.display()
-        ));
+
+    fn in_socket_directory<T>(
+        dir: &OwnedFd,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cwd = crate::secret_files::open_secrets_dir(Path::new("."))
+            .map_err(|e| format!("pin current directory: {e}"))?;
+        rustix::process::fchdir(dir).map_err(|e| format!("enter socket parent: {e}"))?;
+        let result = f();
+        let restored = rustix::process::fchdir(&cwd);
+        restored.map_err(|e| format!("restore current directory after bind: {e}"))?;
+        result
     }
-    crate::secret_files::validate_directory_acl(&dir)?;
-    Ok(dir)
+
+    #[cfg(test)]
+    pub(super) fn bind_in_directory(dir: &OwnedFd, name: &OsStr) -> Result<UnixListener, String> {
+        in_socket_directory(dir, || {
+            UnixListener::bind(Path::new(name)).map_err(|e| e.to_string())
+        })
+    }
+
+    struct SocketStage {
+        dir: OwnedFd,
+        name: OsString,
+        inode: Stat,
+        sockets: OwnedFd,
+        anchor: Option<(OwnedFd, PathBuf)>,
+    }
+
+    fn make_private_dir(
+        parent: &OwnedFd,
+        path: &Path,
+    ) -> Result<(OsString, OwnedFd, Stat), String> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|e| format!("socket staging name: {e}"))?;
+        let name = OsString::from(format!(".postmaster-bind-{}", hex::encode(random)));
+        let _umask = UmaskGuard::for_mode(Mode::RWXU);
+        rfs::mkdirat(parent, &name, Mode::RWXU)
+            .map_err(|e| format!("{}: create socket staging directory: {e}", path.display()))?;
+        let staging = path.join(&name);
+        let opened = (|| -> Result<_, String> {
+            let dir = rfs::openat(parent, &name, DIRECTORY_FLAGS, Mode::empty()).map_err(|e| {
+                format!("{}: open socket staging directory: {e}", staging.display())
+            })?;
+            let stat = socket_dir_stat(&dir, &staging, None)?;
+            Ok((dir, stat))
+        })();
+        let (dir, stat) = opened.inspect_err(|_| {
+            // Custody of the anchor protects the entry immediately upon mkdir.
+            if let Err(e) = rfs::unlinkat(parent, &name, AtFlags::REMOVEDIR) {
+                log(&format!(
+                    "{}: remove socket staging directory: {e}",
+                    staging.display()
+                ));
+            }
+        })?;
+        Ok((name, dir, stat))
+    }
+
+    struct BindParent {
+        dir: OwnedFd,
+        path: PathBuf,
+        original: Stat,
+        // Owner and mode to publish on success. Intermediate custody is temporary.
+        target: Option<(Uid, Mode)>,
+        changed: bool,
+        stage: Option<SocketStage>,
+    }
+
+    impl BindParent {
+        fn hold(&mut self) -> Result<Stat, String> {
+            let effective = rustix::process::geteuid();
+            let before = socket_dir_stat(
+                &self.dir,
+                &self.path,
+                self.target
+                    .map(|(uid, _)| uid.as_raw())
+                    .or(Some(self.original.st_uid)),
+            )?;
+            if effective.is_root() && before.st_uid != 0 {
+                rfs::fchown(&self.dir, Some(effective), None).map_err(|e| {
+                    format!("{}: take socket parent custody: {e}", self.path.display())
+                })?;
+                self.changed = true;
+            }
+            if effective.is_root() {
+                socket_dir_stat(&self.dir, &self.path, None)
+            } else {
+                Ok(before)
+            }
+        }
+
+        fn set_custody(&mut self, owner: Uid, mode: Mode) -> Result<(), String> {
+            let now = rfs::fstat(&self.dir)
+                .map_err(|e| format!("{}: stat socket parent: {e}", self.path.display()))?;
+            if Mode::from_raw_mode(now.st_mode) != mode {
+                rfs::fchmod(&self.dir, mode)
+                    .map_err(|e| format!("{}: set socket parent mode: {e}", self.path.display()))?;
+                self.changed = true;
+            }
+            if now.st_uid != owner.as_raw() {
+                rfs::fchown(&self.dir, Some(owner), None).map_err(|e| {
+                    format!("{}: set socket parent owner: {e}", self.path.display())
+                })?;
+                self.changed = true;
+                // chown can clear special mode bits on some filesystems.
+                if mode.intersects(Mode::SUID | Mode::SGID) {
+                    rfs::fchmod(&self.dir, mode).map_err(|e| {
+                        format!(
+                            "{}: restore socket parent mode bits: {e}",
+                            self.path.display()
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self, commit: bool) -> Result<(), String> {
+            if commit && let Some((owner, mode)) = self.target {
+                return self.set_custody(owner, mode);
+            }
+            if self.changed {
+                self.set_custody(
+                    Uid::from_raw(self.original.st_uid),
+                    Mode::from_raw_mode(self.original.st_mode),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn published_owner(&self) -> u32 {
+            self.target
+                .map_or(self.original.st_uid, |(uid, _)| uid.as_raw())
+        }
+
+        fn ensure_stage(&mut self) -> Result<(), String> {
+            if self.stage.is_none() {
+                let (name, dir, inode) = make_private_dir(&self.dir, &self.path)?;
+                let _umask = UmaskGuard::for_mode(Mode::RWXU);
+                let path = self.path.join(&name);
+                let sockets = rfs::mkdirat(&dir, "new", Mode::RWXU)
+                    .and_then(|()| rfs::openat(&dir, "new", DIRECTORY_FLAGS, Mode::empty()));
+                let sockets = sockets.map_err(|error| {
+                    if let Err(error) = rfs::unlinkat(&dir, "new", AtFlags::REMOVEDIR)
+                        && error != Errno::NOENT
+                    {
+                        log(&format!(
+                            "{}: remove staged socket directory: {error}",
+                            path.display()
+                        ));
+                    }
+                    if let Err(error) =
+                        remove_socket_startup_entry(&self.dir, &name, &inode, AtFlags::REMOVEDIR)
+                    {
+                        log(&format!(
+                            "{}: remove socket staging directory: {error}",
+                            path.display()
+                        ));
+                    }
+                    format!("{}: prepare staged sockets: {error}", path.display())
+                })?;
+                self.stage = Some(SocketStage {
+                    dir,
+                    name,
+                    inode,
+                    sockets,
+                    anchor: None,
+                });
+            }
+            Ok(())
+        }
+
+        fn stage_path(&self, stage: &SocketStage) -> PathBuf {
+            stage
+                .anchor
+                .as_ref()
+                .map_or(&self.path, |(_, path)| path)
+                .join(&stage.name)
+        }
+
+        fn remove_stage(&self, published: bool) -> Result<(), String> {
+            let Some(stage) = self.stage.as_ref() else {
+                return Ok(());
+            };
+            let path = self.stage_path(stage);
+            match rfs::unlinkat(&stage.dir, "new", AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "{}: remove staged socket directory: {e}",
+                        path.display()
+                    ));
+                }
+            }
+            if published
+                && stage.anchor.is_none()
+                && self.published_owner() != rustix::process::geteuid().as_raw()
+            {
+                log(&format!(
+                    "{}: retained private socket staging directory",
+                    path.display()
+                ));
+                return Ok(());
+            }
+            let (dir, anchor_path) = stage
+                .anchor
+                .as_ref()
+                .map_or((&self.dir, &self.path), |(fd, path)| (fd, path));
+            socket_dir_stat(dir, anchor_path, None)?;
+            remove_socket_startup_entry(dir, &stage.name, &stage.inode, AtFlags::REMOVEDIR)
+                .map_err(|e| format!("{}: remove socket staging directory: {e}", path.display()))
+        }
+    }
+
+    struct CreatedSocketDirectory {
+        parent: usize,
+        name: OsString,
+        inode: Stat,
+    }
+
+    struct BindEntry {
+        parent: usize,
+        name: OsString,
+        saved: Option<String>,
+        created: Option<Stat>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct BindStartup {
+        parents: Vec<BindParent>,
+        directories: Vec<CreatedSocketDirectory>,
+        entries: Vec<BindEntry>,
+    }
+
+    pub(super) struct PendingBind(Option<BindStartup>);
+
+    impl PendingBind {
+        pub(super) fn commit(&mut self) -> Result<(), String> {
+            self.commit_with(|directory| directory.finish(true))
+        }
+
+        fn commit_with(
+            &mut self,
+            mut handoff: impl FnMut(&mut BindParent) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let startup = self
+                .0
+                .as_mut()
+                .ok_or("socket startup has already committed")?;
+            startup.prepare_cleanup()?;
+            for directory in startup.parents.iter_mut().rev() {
+                handoff(directory)?;
+            }
+            if let Some(startup) = self.0.take() {
+                startup.discard_backups();
+            }
+            Ok(())
+        }
+
+        #[cfg(test)]
+        pub(super) fn fail_after_first_handoff(&mut self) -> Result<(), String> {
+            let mut first = true;
+            self.commit_with(|directory| {
+                if std::mem::take(&mut first) {
+                    directory.finish(true)
+                } else {
+                    Err("socket directory handoff failed".into())
+                }
+            })
+        }
+    }
+
+    impl Drop for PendingBind {
+        fn drop(&mut self) {
+            if let Some(startup) = &mut self.0 {
+                startup.rollback();
+            }
+        }
+    }
+
+    fn socket_entry_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<Stat>, Errno> {
+        match rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_socket_startup_entry(
+        dir: &OwnedFd,
+        name: &OsStr,
+        inode: &Stat,
+        flags: AtFlags,
+    ) -> Result<(), Errno> {
+        match socket_entry_at(dir, name)? {
+            Some(named) if same_inode(&named, inode) && named.st_uid == inode.st_uid => {
+                rfs::unlinkat(dir, name, flags)
+            }
+            Some(_) => Err(Errno::BUSY),
+            None => Ok(()),
+        }
+    }
+
+    impl BindStartup {
+        fn pin(&mut self, path: &Path, fd: &OwnedFd, uid: Option<u32>) -> Result<usize, String> {
+            let original = socket_dir_stat(fd, path, uid)?;
+            if let Some(index) = self
+                .parents
+                .iter()
+                .position(|dir| same_inode(&dir.original, &original))
+            {
+                return Ok(index);
+            }
+            let dir = fd
+                .try_clone()
+                .map_err(|e| format!("{}: pin socket parent: {e}", path.display()))?;
+            let index = self.parents.len();
+            self.parents.push(BindParent {
+                dir,
+                path: path.to_path_buf(),
+                original,
+                target: None,
+                changed: false,
+                stage: None,
+            });
+            Ok(index)
+        }
+
+        pub(super) fn open_parent(
+            &mut self,
+            path: &Path,
+            domain: &SocketDomain,
+            uid: Option<u32>,
+        ) -> Result<(OwnedFd, SocketDomain), String> {
+            let mut planned = domain.traversed.iter();
+            let mut traversed = Vec::with_capacity(domain.traversed.len());
+            let (resolved, fd) = walk_socket_parent(path, |component, parent, name, fd| {
+                let Some((expected_path, expected)) = planned.next() else {
+                    return Err(format!("{}: socket ancestry changed", path.display()));
+                };
+                if expected_path != component {
+                    return Err(format!("{}: socket ancestry changed", path.display()));
+                }
+                if let Some(fd) = fd {
+                    let actual = socket_dir_stat(&fd, component, uid)?;
+                    let matches = match expected {
+                        Some(expected) => same_inode(expected, &actual),
+                        None => self
+                            .directories
+                            .iter()
+                            .any(|created| same_inode(&created.inode, &actual)),
+                    };
+                    if !matches {
+                        return Err(format!(
+                            "{}: socket directory changed during startup",
+                            component.display()
+                        ));
+                    }
+                    if rustix::process::geteuid().is_root() && actual.st_uid != 0 {
+                        let index = self.pin(component, &fd, uid)?;
+                        self.parents[index].hold()?;
+                        let parent = parent.ok_or("socket ancestor has no pinned parent")?;
+                        let named = socket_entry_at(parent, name).map_err(|e| {
+                            format!("{}: verify socket ancestry: {e}", component.display())
+                        })?;
+                        if !named.is_some_and(|named| same_inode(&actual, &named)) {
+                            return Err(format!(
+                                "{}: socket ancestry changed while taking custody",
+                                component.display()
+                            ));
+                        }
+                    }
+                    traversed.push((component.to_path_buf(), Some(actual)));
+                    return Ok(Some(fd));
+                }
+                if expected.is_some() {
+                    return Err(format!(
+                        "{}: socket directory disappeared",
+                        component.display()
+                    ));
+                }
+                let parent = parent.ok_or("socket directory parent was not opened")?;
+                let index = self.pin(component.parent().unwrap_or(Path::new("/")), parent, uid)?;
+                self.parents[index].hold()?;
+                let anchor = component.parent().ok_or("socket directory has no parent")?;
+                let (stage, fd, inode) = make_private_dir(parent, anchor)?;
+                if let Err(e) =
+                    rfs::renameat_with(parent, &stage, parent, name, RenameFlags::NOREPLACE)
+                {
+                    if let Err(cleanup) =
+                        remove_socket_startup_entry(parent, &stage, &inode, AtFlags::REMOVEDIR)
+                    {
+                        log(&format!(
+                            "{}: remove staged socket directory: {cleanup}",
+                            anchor.join(&stage).display()
+                        ));
+                    }
+                    return Err(format!(
+                        "{}: create socket parent: {e}",
+                        component.display()
+                    ));
+                }
+                self.directories.push(CreatedSocketDirectory {
+                    parent: index,
+                    name: name.to_owned(),
+                    inode,
+                });
+                self.pin(component, &fd, uid)?;
+                traversed.push((component.to_path_buf(), Some(inode)));
+                Ok(Some(fd))
+            })?;
+            if resolved != domain.parent || planned.next().is_some() {
+                return Err(format!("{}: socket ancestry changed", path.display()));
+            }
+            let fd =
+                fd.ok_or_else(|| format!("{}: socket parent was not opened", path.display()))?;
+            Ok((
+                fd,
+                SocketDomain {
+                    parent: resolved,
+                    traversed,
+                    uid: domain.uid,
+                },
+            ))
+        }
+
+        fn bind_one(
+            &mut self,
+            path: &Path,
+            name: &OsStr,
+            parent: usize,
+            expected: Option<u32>,
+        ) -> Result<UnixListener, String> {
+            let directory = &mut self.parents[parent];
+            let held = directory.hold()?;
+            let previous = socket_entry_at(&directory.dir, name)
+                .map_err(|e| format!("{}: stat socket entry: {e}", path.display()))?;
+            if let Some(previous) = previous {
+                if !FileType::from_raw_mode(previous.st_mode).is_socket() {
+                    return Err(format!(
+                        "{}: refusing to replace a non-socket",
+                        path.display()
+                    ));
+                }
+                if held.st_mode & 0o022 != 0
+                    && previous.st_uid != 0
+                    && previous.st_uid != rustix::process::geteuid().as_raw()
+                {
+                    return Err(format!(
+                        "{}: refusing to replace a foreign-owned socket in a shared directory",
+                        path.display()
+                    ));
+                }
+            }
+            use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+            // Keep pathname binds within the same NUL-terminated limit as std clients.
+            SocketAddr::from_pathname(name)
+                .map_err(|e| format!("{}: bind: {e}", path.display()))?;
+            let address = SocketAddrUnix::new(Path::new(name))
+                .map_err(|e| format!("{}: bind: {e}", path.display()))?;
+            let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+                .map_err(|e| format!("{}: socket: {e}", path.display()))?;
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
+                .map_err(|e| format!("{}: socket close on exec: {e}", path.display()))?;
+            let mode = Mode::from_bits_truncate(if expected.is_some() { 0o666 } else { 0o600 });
+            directory.ensure_stage()?;
+            let stage = directory
+                .stage
+                .as_ref()
+                .ok_or("socket staging directory is missing")?;
+            let saved = self.entries.len().to_string();
+            self.entries.push(BindEntry {
+                parent,
+                name: name.to_owned(),
+                saved: None,
+                created: None,
+            });
+            let entry = self
+                .entries
+                .last_mut()
+                .ok_or("bound socket entry was not recorded")?;
+            let published = (|| {
+                in_socket_directory(&stage.sockets, || {
+                    let _umask = UmaskGuard::for_mode(mode);
+                    net::bind(&fd, &address).map_err(|e| format!("bind: {e}"))
+                })?;
+                let stat = rfs::statat(&stage.sockets, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| format!("stat staged socket entry: {e}"))?;
+                // As in UnixListener::bind, let Linux and macOS cap the native backlog.
+                net::listen(&fd, -1).map_err(|e| format!("listen: {e}"))?;
+                if previous.is_some() {
+                    rfs::renameat(&directory.dir, name, &stage.dir, &saved)
+                        .map_err(|e| format!("save prior socket entry: {e}"))?;
+                    entry.saved = Some(saved);
+                }
+                rfs::renameat_with(
+                    &stage.sockets,
+                    name,
+                    &directory.dir,
+                    name,
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(|e| format!("publish bound socket: {e}"))?;
+                entry.created = Some(stat);
+                Ok(())
+            })();
+            published
+                .inspect_err(|_: &String| {
+                    if let Err(e) = rfs::unlinkat(&stage.sockets, name, AtFlags::empty())
+                        && e != Errno::NOENT
+                    {
+                        log(&format!(
+                            "{}: remove staged socket: {e}",
+                            directory.stage_path(stage).join("new").join(name).display()
+                        ));
+                    }
+                })
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(UnixListener::from(fd))
+        }
+
+        fn restore_entry(directory: &mut BindParent, entry: BindEntry) -> Result<(), String> {
+            let held = directory.hold()?;
+            let current =
+                socket_entry_at(&directory.dir, &entry.name).map_err(|e| e.to_string())?;
+            let ours = matches!((&current, &entry.created),
+            (Some(current), Some(created)) if same_inode(current, created) && current.st_uid == created.st_uid);
+            if current.is_some() && !ours {
+                return Err("the socket pathname is occupied by another entry".into());
+            }
+            if let Some(saved) = entry.saved {
+                let backup = directory
+                    .stage
+                    .as_ref()
+                    .ok_or("socket backup directory is missing")?;
+                if current.is_none() && held.st_mode & 0o022 != 0 {
+                    rfs::renameat_with(
+                        &backup.dir,
+                        &saved,
+                        &directory.dir,
+                        &entry.name,
+                        RenameFlags::NOREPLACE,
+                    )
+                } else {
+                    rfs::renameat(&backup.dir, &saved, &directory.dir, &entry.name)
+                }
+                .map_err(|e| e.to_string())?;
+            } else if ours {
+                rfs::unlinkat(&directory.dir, &entry.name, AtFlags::empty())
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+
+        fn rollback(&mut self) {
+            for entry in self.entries.drain(..).rev() {
+                if entry.created.is_none() && entry.saved.is_none() {
+                    continue;
+                }
+                let directory = &mut self.parents[entry.parent];
+                let path = directory.path.join(&entry.name);
+                let backup = entry.saved.as_ref().and_then(|saved| {
+                    directory
+                        .stage
+                        .as_ref()
+                        .map(|backup| directory.stage_path(backup).join(saved))
+                });
+                if let Err(error) = Self::restore_entry(directory, entry) {
+                    log(&format!(
+                        "{}: restore socket entry: {error}",
+                        path.display()
+                    ));
+                    if let Some(backup) = backup {
+                        log(&format!("saved socket entry: {}", backup.display()));
+                    }
+                }
+            }
+            for directory in self.parents.iter_mut().filter(|dir| dir.stage.is_some()) {
+                if let Err(error) = directory.hold().and_then(|_| directory.remove_stage(false)) {
+                    log(&error);
+                }
+            }
+            for created in self.directories.iter().rev() {
+                if let Some(child) = self.parents.iter_mut().find(|directory| {
+                    directory.changed && same_inode(&created.inode, &directory.original)
+                }) && let Err(error) = child.hold()
+                {
+                    log(&error);
+                    continue;
+                }
+                let parent = &mut self.parents[created.parent];
+                if let Err(error) = parent.hold().and_then(|_| {
+                    remove_socket_startup_entry(
+                        &parent.dir,
+                        &created.name,
+                        &created.inode,
+                        AtFlags::REMOVEDIR,
+                    )
+                    .map_err(|e| e.to_string())
+                }) {
+                    log(&format!(
+                        "{}: remove new socket directory: {error}",
+                        parent.path.join(&created.name).display()
+                    ));
+                }
+            }
+            for directory in self.parents.iter_mut().rev() {
+                if let Err(error) = directory.finish(false) {
+                    log(&error);
+                }
+            }
+        }
+
+        fn discard_backups(&self) {
+            for entry in &self.entries {
+                let directory = &self.parents[entry.parent];
+                if let (Some(saved), Some(stage)) = (&entry.saved, &directory.stage)
+                    && let Err(error) = rfs::unlinkat(&stage.dir, saved, AtFlags::empty())
+                {
+                    log(&format!(
+                        "{}: remove saved socket: {error}",
+                        directory.stage_path(stage).join(saved).display()
+                    ));
+                }
+            }
+            for directory in &self.parents {
+                if let Err(error) = directory.remove_stage(true) {
+                    log(&error);
+                }
+            }
+        }
+
+        fn prepare_cleanup(&mut self) -> Result<(), String> {
+            let uid = rustix::process::geteuid().as_raw();
+            let peer_directories: HashSet<_> = self
+                .parents
+                .iter()
+                .filter(|directory| directory.published_owner() != uid)
+                .map(|directory| (directory.original.st_dev, directory.original.st_ino))
+                .collect();
+            let saved_parents: HashSet<_> = self
+                .entries
+                .iter()
+                .filter(|entry| entry.saved.is_some())
+                .map(|entry| entry.parent)
+                .collect();
+            for (index, directory) in self.parents.iter_mut().enumerate() {
+                if directory.stage.is_none() {
+                    continue;
+                }
+                if !saved_parents.contains(&index) {
+                    directory.remove_stage(false)?;
+                    directory.stage = None;
+                } else if directory.published_owner() != uid
+                    && let Some(stage) = &mut directory.stage
+                {
+                    let mut previous = None;
+                    for path in directory.path.ancestors().skip(1) {
+                        let anchor = match rfs::openat(
+                            previous.as_ref().unwrap_or(&directory.dir),
+                            "..",
+                            DIRECTORY_FLAGS,
+                            Mode::empty(),
+                        ) {
+                            Ok(fd) => fd,
+                            Err(e) => {
+                                log(&format!(
+                                    "{}: open socket staging anchor: {e}",
+                                    path.display()
+                                ));
+                                break;
+                            }
+                        };
+                        let stat = match rfs::fstat(&anchor) {
+                            Ok(stat) => stat,
+                            Err(e) => {
+                                log(&format!(
+                                    "{}: stat socket staging anchor: {e}",
+                                    path.display()
+                                ));
+                                break;
+                            }
+                        };
+                        if stat.st_dev != stage.inode.st_dev {
+                            break;
+                        }
+                        if !peer_directories.contains(&(stat.st_dev, stat.st_ino))
+                            && socket_dir_stat(&anchor, path, None).is_ok()
+                        {
+                            match rfs::renameat_with(
+                                &directory.dir,
+                                &stage.name,
+                                &anchor,
+                                &stage.name,
+                                RenameFlags::NOREPLACE,
+                            ) {
+                                Ok(()) => {
+                                    stage.anchor = Some((anchor, path.to_path_buf()));
+                                    break;
+                                }
+                                Err(Errno::XDEV) => break,
+                                Err(e) => log(&format!(
+                                    "{}: move socket staging directory: {e}",
+                                    path.display()
+                                )),
+                            }
+                        }
+                        previous = Some(anchor);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) type Listeners = Vec<(UnixListener, PathBuf)>;
+
+    pub(super) fn prepare_configured(
+        endpoints: Vec<(&Path, Option<u32>)>,
+    ) -> Result<(PendingBind, Listeners), String> {
+        let euid = rustix::process::geteuid().as_raw();
+        let plans: Vec<_> = endpoints
+            .iter()
+            .map(|(path, peer)| {
+                let parent = path.parent().ok_or("socket requires a parent directory")?;
+                socket_domain(
+                    parent,
+                    if euid == 0 { peer.unwrap_or(0) } else { euid },
+                    |fd, path| socket_dir_stat(fd, path, *peer),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        check_socket_domains(&plans)?;
+        let mut startup = BindStartup::default();
+        let result = (|| {
+            let mut parents = Vec::with_capacity(endpoints.len());
+            let mut domains = Vec::with_capacity(endpoints.len());
+            for ((path, expected), plan) in endpoints.iter().zip(&plans) {
+                let parent_path = path.parent().ok_or("socket requires a parent directory")?;
+                let (dir, domain) = startup.open_parent(parent_path, plan, *expected)?;
+                parents.push(startup.pin(&domain.parent, &dir, *expected)?);
+                domains.push(domain);
+            }
+            check_socket_domains(&domains)?;
+
+            if euid == 0 {
+                let inode = |stat: &Stat| (stat.st_dev, stat.st_ino);
+                let mut searchable: HashSet<_> = domains
+                    .iter()
+                    .filter(|domain| domain.uid != 0)
+                    .flat_map(|domain| {
+                        domain
+                            .traversed
+                            .iter()
+                            .filter_map(|(_, stat)| stat.as_ref().map(inode))
+                    })
+                    .collect();
+                for domain in domains.iter().filter(|domain| domain.uid != 0) {
+                    if let Some(stat) = domain.parent_stat() {
+                        searchable.remove(&inode(stat));
+                    }
+                }
+                let created: HashSet<_> = startup
+                    .directories
+                    .iter()
+                    .map(|dir| inode(&dir.inode))
+                    .collect();
+                for directory in &mut startup.parents {
+                    let identity = inode(&directory.original);
+                    if searchable.contains(&identity) && created.contains(&identity) {
+                        directory.target = Some((Uid::ROOT, Mode::from_bits_truncate(0o711)));
+                    }
+                }
+                for ((_, peer), &parent) in endpoints.iter().zip(&parents) {
+                    let Some(owner) = peer else { continue };
+                    let directory = &mut startup.parents[parent];
+                    let identity = inode(&directory.original);
+                    if searchable.contains(&identity) {
+                        if created.contains(&identity) {
+                            directory.target = Some((Uid::ROOT, Mode::from_bits_truncate(0o511)));
+                        }
+                    } else if *owner != 0 || directory.original.st_mode & 0o022 == 0 {
+                        directory.target = Some((Uid::from_raw(*owner), Mode::RUSR | Mode::XUSR));
+                    }
+                }
+            }
+
+            let mut bound = HashMap::<_, &Path>::new();
+            let mut out = Vec::with_capacity(endpoints.len());
+            for ((path, expected), parent) in endpoints.into_iter().zip(parents) {
+                let name = path.file_name().ok_or("socket requires a file name")?;
+                if let Some(stat) = socket_entry_at(&startup.parents[parent].dir, name)
+                    .map_err(|e| format!("{}: stat socket entry: {e}", path.display()))?
+                    && let Some(previous) = bound.get(&(stat.st_dev, stat.st_ino))
+                {
+                    return Err(format!(
+                        "{} and {} refer to the same socket entry",
+                        previous.display(),
+                        path.display()
+                    ));
+                }
+                let listener = startup.bind_one(path, name, parent, expected)?;
+                let entry = startup
+                    .entries
+                    .last()
+                    .and_then(|entry| entry.created)
+                    .ok_or("bound socket entry was not recorded")?;
+                bound.insert((entry.st_dev, entry.st_ino), path);
+                out.push((listener, path.to_path_buf()));
+            }
+            Ok(out)
+        })();
+        let pending = PendingBind(Some(startup));
+        Ok((pending, result?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_configured(
+        endpoints: Vec<(&Path, Option<u32>)>,
+    ) -> Result<Listeners, String> {
+        let (mut pending, listeners) = prepare_configured(endpoints)?;
+        pending.commit()?;
+        Ok(listeners)
+    }
 }
 
-fn bind_in_directory(dir: &OwnedFd, name: &std::ffi::OsStr) -> Result<UnixListener, String> {
-    let cwd = crate::secret_files::open_secrets_dir(Path::new("."))
-        .map_err(|e| format!("pin current directory: {e}"))?;
-    rustix::process::fchdir(dir).map_err(|e| format!("enter socket parent: {e}"))?;
-    let listener = UnixListener::bind(Path::new(name));
-    let restored = rustix::process::fchdir(&cwd);
-    restored.map_err(|e| format!("restore current directory after bind: {e}"))?;
-    listener.map_err(|e| format!("bind: {e}"))
+fn prepare_bound_listeners(
+    cfg: &Config,
+    peer_uids: &std::collections::HashMap<PathBuf, Option<u32>>,
+) -> Result<(binding::PendingBind, binding::Listeners), String> {
+    binding::prepare_configured(
+        cfg.credentials
+            .keys()
+            .map(|path| (path.as_path(), peer_uids.get(path).copied().flatten()))
+            .collect(),
+    )
 }
 
-/// Bind and listen on all configured credential sockets. Returns
-/// a vector of `(UnixListener, path)` pairs ready for serving (the entry
-/// is re-looked-up by the caller).
-/// Call during single-threaded startup: bind mode temporarily changes umask and cwd.
+/// Bind and listen on all configured credential sockets or adopt activated sockets.
+///
+/// Each returned listener is paired with its configured path. Call during
+/// single-threaded startup, while bind mode may change the umask and cwd.
+/// Self-binding commits after every listener is ready and directory custody
+/// has been handed off. The daemon also waits for its serving workers before
+/// committing.
 ///
 /// # Errors
 ///
-/// Return an error if configured endpoints alias the same socket entry or
-/// the listeners cannot be bound or adopted.
+/// Fails if endpoint paths conflict, custody cannot be established, or a
+/// listener cannot be bound or adopted. Bind failures before commit trigger
+/// rollback and report any recovery that cannot be completed safely.
 pub fn acquire_listeners(
     cfg: &Config,
     bind: bool,
     peer_uids: &std::collections::HashMap<PathBuf, Option<u32>>,
 ) -> Result<Vec<(UnixListener, PathBuf)>, String> {
     if bind {
-        use rustix::fs::{AtFlags, FileType, statat};
-
-        validate_socket_domains(cfg, peer_uids, rustix::process::geteuid().as_raw())?;
-        let am_root = rustix::process::geteuid().is_root();
-        let mut bound = std::collections::HashMap::<_, &Path>::new();
-        let mut out = Vec::new();
-        for path in cfg.credentials.keys() {
-            let expected = peer_uids.get(path).copied().flatten();
-            let parent = path.parent().ok_or("socket requires a parent directory")?;
-            let name = path.file_name().ok_or("socket requires a file name")?;
-            let dir_fd = open_socket_parent(parent, expected)?;
-            // Check the directory entry, since a listener fd refers to the socket itself.
-            let previous = match statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(stat) => bound.get(&(stat.st_dev, stat.st_ino)),
-                Err(rustix::io::Errno::NOENT) => None,
-                Err(e) => return Err(format!("{}: stat socket entry: {e}", path.display())),
-            };
-            if let Some(previous) = previous {
-                return Err(format!(
-                    "{} and {} refer to the same socket entry",
-                    previous.display(),
-                    path.display()
-                ));
-            }
-            // The parent directory is the filesystem half of the ACL:
-            // owned by the consumer's user, execute-only-for-owner, so
-            // only that user (and root) can even reach the socket. Only
-            // meaningful when we run privileged; dev runs skip it.
-            if am_root && let Some(uid) = expected {
-                rustix::fs::fchown(&dir_fd, Some(rustix::fs::Uid::from_raw(uid)), None)
-                    .map_err(|e| format!("{}: fchown: {e}", parent.display()))?;
-                rustix::fs::fchmod(&dir_fd, rustix::fs::Mode::from_bits_truncate(0o500))
-                    .map_err(|e| format!("{}: fchmod: {e}", parent.display()))?;
-            }
-            let _ = rustix::fs::unlinkat(&dir_fd, name, AtFlags::empty());
-            // connect(2) needs write on the socket inode; the reachability
-            // gate is the 0500 parent dir plus the peer-credential check.
-            let mode = if expected.is_some() { 0o666 } else { 0o600 };
-            // fchmod on Linux changes the sockfs inode, not the pathname;
-            // Darwin rejects it. Bind with the final mode to avoid a chmod race.
-            let l = {
-                let _umask_guard =
-                    UmaskGuard::around_bind(rustix::fs::Mode::from_bits_truncate(mode));
-                bind_in_directory(&dir_fd, name).map_err(|e| format!("{}: {e}", path.display()))?
-            };
-            let stat = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| format!("{}: stat bound socket entry: {e}", path.display()))?;
-            if !FileType::from_raw_mode(stat.st_mode).is_socket() {
-                return Err(format!("{}: bound entry is not a socket", path.display()));
-            }
-            bound.insert((stat.st_dev, stat.st_ino), path);
-            out.push((l, path.clone()));
-        }
-        return Ok(out);
+        let (mut pending, listeners) = prepare_bound_listeners(cfg, peer_uids)?;
+        pending.commit()?;
+        return Ok(listeners);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1014,7 +1854,8 @@ fn preflight_credentials(
 /// Load keys under the configured source's custody rules, bind sockets, and serve credential requests.
 ///
 /// The caller applies process hardening. Normally runs until process termination.
-/// A single socket is served on the calling thread.
+/// A single socket is served on the calling thread. Serving workers wait for
+/// the socket transaction to commit before reading credentials.
 ///
 /// # Errors
 /// Returns startup failures and unwinding panics observed while serving a single
@@ -1051,42 +1892,77 @@ pub fn run(args: &Args) -> Result<(), String> {
         );
     }
 
-    let listeners = acquire_listeners(&cfg, args.bind, &peer_uids)?;
+    let (mut pending, listeners) = if args.bind {
+        let (pending, listeners) = prepare_bound_listeners(&cfg, &peer_uids)?;
+        (Some(pending), listeners)
+    } else {
+        (None, acquire_listeners(&cfg, false, &peer_uids)?)
+    };
     let single_socket = listeners.len() == 1;
-    let mut handles = Vec::new();
-    for (listener, path) in listeners {
-        let entry = match cfg.credentials.get(&path) {
-            Some(e) => e.clone(),
-            // Unreachable (listeners derive from cfg.credentials), but a clear error
-            // beats an abort under panic=abort.
-            None => {
-                return Err(format!(
-                    "{}: internal: listener path missing from config",
-                    path.display()
-                ));
+    let mut workers = Vec::with_capacity(listeners.len());
+    let prepared = (|| {
+        for (listener, path) in listeners {
+            let entry = cfg
+                .credentials
+                .get(&path)
+                .ok_or_else(|| {
+                    format!(
+                        "{}: internal: listener path missing from config",
+                        path.display()
+                    )
+                })?
+                .clone();
+            let peer_uid = peer_uids.get(&path).copied().flatten();
+            let ring = Arc::clone(&ring);
+            let allow = args.allow_nonroot;
+            let label = path.clone();
+            let serve_socket = move || serve(listener, path, entry, peer_uid, ring, allow);
+            if single_socket {
+                if let Some(pending) = &mut pending {
+                    pending.commit()?;
+                }
+                // A dedicated worker would allocate another stack within the memory-lock budget.
+                log("serving 1 socket(s)");
+                return std::panic::catch_unwind(serve_socket)
+                    .map_err(|_| "credential server thread panicked".into());
             }
-        };
-        let peer_uid = peer_uids.get(&path).copied().flatten();
-        let ring = Arc::clone(&ring);
-        let allow = args.allow_nonroot;
-        let label = path.clone();
-        let serve_socket = move || serve(listener, path, entry, peer_uid, ring, allow);
-        if single_socket {
-            // A dedicated worker would allocate another stack within the memory-lock budget.
-            log("serving 1 socket(s)");
-            return std::panic::catch_unwind(serve_socket)
-                .map_err(|_| "credential server thread panicked".into());
-        }
-        handles.push(
-            thread::Builder::new()
+            let (start, gate) = std::sync::mpsc::channel();
+            let handle = thread::Builder::new()
                 .name(format!("serve:{}", label.display()))
-                .spawn(serve_socket)
-                .map_err(|e| format!("spawn: {e}"))?,
-        );
+                .spawn(move || {
+                    if gate.recv().is_ok() {
+                        serve_socket();
+                    }
+                })
+                .map_err(|e| format!("spawn: {e}"))?;
+            workers.push((start, handle));
+        }
+        if let Some(pending) = &mut pending {
+            pending.commit()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        for (start, worker) in workers {
+            drop(start);
+            if worker.join().is_err() {
+                log("credential server thread panicked during startup");
+            }
+        }
+        return Err(error);
     }
-    log(&format!("serving {} socket(s)", handles.len()));
-    for h in handles {
-        h.join().map_err(|_| "credential server thread panicked")?;
+    if !workers.is_empty() {
+        log(&format!("serving {} socket(s)", workers.len()));
+    }
+    for (start, _) in &workers {
+        start
+            .send(())
+            .map_err(|_| "credential server worker exited before serving".to_owned())?;
+    }
+    for (_, worker) in workers {
+        worker
+            .join()
+            .map_err(|_| "credential server thread panicked")?;
     }
     Ok(())
 }
@@ -1327,14 +2203,20 @@ mod tests {
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&parent, dir.join("alias")).unwrap();
         let path = dir.join("alias/new/../nested");
-        let opened = open_socket_parent(&path, None);
+        let uid = rustix::process::geteuid().as_raw();
+        let open = |path: &Path| {
+            let plan = binding::socket_domain(path, uid, |fd, path| {
+                binding::socket_dir_stat(fd, path, None)
+            })?;
+            binding::BindStartup::default()
+                .open_parent(path, &plan, None)
+                .map(|(fd, _)| fd)
+        };
+        let opened = open(&path);
         if !crate::test_util::root_has_trusted_owner() {
             assert_eq!(
                 opened.unwrap_err(),
-                format!(
-                    "{}: socket ancestor is owned by an untrusted user",
-                    path.display()
-                )
+                "/: socket ancestor is owned by an untrusted user"
             );
             assert!(!parent.join("new").exists());
             assert!(!parent.join("nested").exists());
@@ -1345,15 +2227,11 @@ mod tests {
             rustix::fs::fstat(&opened).unwrap().st_ino,
             fs::metadata(parent.join("nested")).unwrap().ino()
         );
-        assert!(open_socket_parent(&dir.join("alias"), None).is_err());
+        assert!(open(&dir.join("alias")).is_err());
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(open(&parent).unwrap_err().contains("untrusted replacement"));
         assert!(
-            open_socket_parent(&parent, None)
-                .unwrap_err()
-                .contains("untrusted replacement")
-        );
-        assert!(
-            open_socket_parent(&parent.join("nested"), None)
+            open(&parent.join("nested"))
                 .unwrap_err()
                 .contains("untrusted replacement")
         );
@@ -1377,14 +2255,19 @@ mod tests {
         let dir = crate::test_util::temp_dir::TestDir::new("socket-pin");
         let parent = dir.join("parent");
         fs::create_dir(&parent).unwrap();
-        let fd = open_socket_parent(&parent, None);
+        let fd =
+            binding::socket_domain(&parent, rustix::process::geteuid().as_raw(), |fd, path| {
+                binding::socket_dir_stat(fd, path, None)
+            })
+            .and_then(|plan| {
+                binding::BindStartup::default()
+                    .open_parent(&parent, &plan, None)
+                    .map(|(fd, _)| fd)
+            });
         if !crate::test_util::root_has_trusted_owner() {
             assert_eq!(
                 fd.unwrap_err(),
-                format!(
-                    "{}: socket ancestor is owned by an untrusted user",
-                    parent.display()
-                )
+                "/: socket ancestor is owned by an untrusted user"
             );
             assert!(!parent.join("cred.sock").exists());
             return;
@@ -1394,11 +2277,11 @@ mod tests {
         fs::create_dir(dir.join("unrelated")).unwrap();
         std::os::unix::fs::symlink(dir.join("unrelated"), &parent).unwrap();
         let cwd = std::env::current_dir().unwrap();
-        let listener = bind_in_directory(&fd, std::ffi::OsStr::new("cred.sock")).unwrap();
+        let listener = binding::bind_in_directory(&fd, std::ffi::OsStr::new("cred.sock")).unwrap();
         assert_eq!(std::env::current_dir().unwrap(), cwd);
         assert!(dir.join("pinned/cred.sock").exists());
         assert!(!dir.join("unrelated/cred.sock").exists());
-        assert!(bind_in_directory(&fd, std::ffi::OsStr::new("cred.sock")).is_err());
+        assert!(binding::bind_in_directory(&fd, std::ffi::OsStr::new("cred.sock")).is_err());
         assert_eq!(std::env::current_dir().unwrap(), cwd);
         drop(listener);
     }
@@ -1454,8 +2337,8 @@ mod tests {
         assert!(err.contains(first.to_str().unwrap()), "{err}");
         assert!(err.contains(alias.to_str().unwrap()), "{err}");
 
-        // The first bind from the failed startup leaves a stale socket on this path.
-        assert!(fs::symlink_metadata(&first).is_ok());
+        assert!(!first.exists());
+        drop(UnixListener::bind(&first).unwrap());
         let listeners = bind_pair(&other).unwrap();
         assert_eq!(listeners.len(), 2);
         for (listener, path) in &listeners {
@@ -1467,6 +2350,113 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn socket_bind_preserves_access_and_rolls_back_the_set() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        const CHILD: &str = "POSTMASTER_TEST_SOCKET_STARTUP";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::tests::socket_bind_preserves_access_and_rolls_back_the_set",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        if !crate::test_util::root_has_trusted_owner() {
+            return;
+        }
+        let privileged = rustix::process::geteuid().is_root();
+        let peer = if privileged {
+            Some(uid_of("nobody").unwrap())
+        } else {
+            None
+        };
+        for reverse in [false, true] {
+            let dir =
+                crate::test_util::temp_dir::TestDir::new_in("socket-order", Path::new("/tmp"));
+            let base = dir.join("base");
+            fs::create_dir(&base).unwrap();
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o750)).unwrap();
+            let missing = base.join("new");
+            std::os::unix::fs::symlink(&missing, dir.join("alias")).unwrap();
+            let first = base.join("first.sock");
+            let second = dir.join("alias/peer/second.sock");
+            let mut endpoints = vec![(first.as_path(), Some(0)), (second.as_path(), peer)];
+            if reverse {
+                endpoints.reverse();
+            }
+            let listeners = binding::bind_configured(endpoints).unwrap();
+            for (listener, path) in listeners {
+                listener.set_nonblocking(true).unwrap();
+                let _client = UnixStream::connect(path).unwrap();
+                assert!(listener.accept().is_ok());
+            }
+            assert_eq!(fs::metadata(&base).unwrap().mode() & 0o777, 0o750);
+            if let Some(peer) = peer {
+                assert_eq!(fs::metadata(&missing).unwrap().mode() & 0o777, 0o711);
+                let parent = fs::metadata(missing.join("peer")).unwrap();
+                assert_eq!((parent.uid(), parent.mode() & 0o777), (peer, 0o500));
+            }
+        }
+
+        let dir = crate::test_util::temp_dir::TestDir::new_in("socket-rollback", Path::new("/tmp"));
+        let parent = dir.join("parent");
+        fs::create_dir(&parent).unwrap();
+        let stale = parent.join("saved.sock");
+        drop(UnixListener::bind(&stale).unwrap());
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o750)).unwrap();
+        if let Some(peer) = peer {
+            rustix::fs::chown(&parent, Some(rustix::fs::Uid::from_raw(peer)), None).unwrap();
+        }
+        let original = fs::metadata(&stale).unwrap();
+        let metadata = fs::metadata(&parent).unwrap();
+        let fresh = dir.join("new/live.sock");
+        let bad = dir.join("later").join("x".repeat(108));
+        let error = binding::bind_configured(vec![(&stale, peer), (&fresh, None), (&bad, None)])
+            .unwrap_err();
+        assert!(error.contains("bind:"), "{error}");
+        let restored = fs::metadata(&stale).unwrap();
+        assert_eq!(
+            (restored.dev(), restored.ino()),
+            (original.dev(), original.ino())
+        );
+        let restored = fs::metadata(&parent).unwrap();
+        assert_eq!(
+            (restored.uid(), restored.gid(), restored.mode()),
+            (metadata.uid(), metadata.gid(), metadata.mode()),
+        );
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert!(!dir.join("new").exists());
+        assert!(!dir.join("later").exists());
+
+        let (mut pending, listeners) =
+            binding::prepare_configured(vec![(&fresh, None), (&stale, peer)]).unwrap();
+        assert_eq!(
+            pending.fail_after_first_handoff().unwrap_err(),
+            "socket directory handoff failed"
+        );
+        drop(listeners);
+        drop(pending);
+        let restored = fs::metadata(&stale).unwrap();
+        assert_eq!(
+            (restored.dev(), restored.ino()),
+            (original.dev(), original.ino())
+        );
+        let restored = fs::metadata(&parent).unwrap();
+        assert_eq!(
+            (restored.uid(), restored.gid(), restored.mode()),
+            (metadata.uid(), metadata.gid(), metadata.mode())
+        );
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert!(!dir.join("new").exists());
     }
 
     #[test]
@@ -1638,43 +2628,30 @@ mod tests {
         for second in [
             parent.join("B.sock"),
             parent.join("nested/B.sock"),
-            dir.join("alias/B.sock"),
+            dir.join("alias/nested/B.sock"),
             parent.join("unused/../B.sock"),
             parent.join("escape/sub/B.sock"),
         ] {
             let first = parent.join("A.sock");
-            let cfg = Config {
-                keys: KeysSource::File(dir.join(".env.keys")),
-                credentials: [first.clone(), second.clone()]
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p,
-                            Entry {
-                                env_file: dir.join(".env"),
-                                key: "KEY".into(),
-                                env_file_sha256: Vec::new(),
-                                peer_user: None,
-                                protocol: SocketProtocol::Raw,
-                            },
-                        )
-                    })
-                    .collect(),
+            let check = |first_uid, second_uid| {
+                // The package sandbox can deny custody at / before this topology
+                // check. Exercise the ownership graph independently of that check.
+                let stat =
+                    |fd: &OwnedFd, _: &Path| rustix::fs::fstat(fd).map_err(|e| e.to_string());
+                let domains = [
+                    binding::socket_domain(first.parent().unwrap(), first_uid, stat)?,
+                    binding::socket_domain(second.parent().unwrap(), second_uid, stat)?,
+                ];
+                binding::check_socket_domains(&domains)
             };
-            let mut peers = [(first.clone(), Some(1001)), (second.clone(), Some(1002))]
-                .into_iter()
-                .collect();
             assert!(
-                validate_socket_domains(&cfg, &peers, 0)
+                check(1001, 1002)
                     .unwrap_err()
                     .contains("conflicting ownership")
             );
             assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
-            peers.insert(second.clone(), Some(1001));
-            validate_socket_domains(&cfg, &peers, 0).unwrap();
-            peers.insert(first.clone(), None);
-            peers.insert(second, Some(0));
-            validate_socket_domains(&cfg, &peers, 0).unwrap();
+            check(1001, 1001).unwrap();
+            check(0, 0).unwrap();
         }
     }
 }

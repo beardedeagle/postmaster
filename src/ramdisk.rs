@@ -4,15 +4,13 @@
 //! owned by the service user. The final component cannot be a symlink.
 //!
 //! The launcher uses this check when `verify_ramdisk` is configured on macOS.
-//! The watchdog bounds helper execution so it can resume reconciliation.
+//! Both callers bound helper execution time and collected output.
 //! Linux integrations provide and secure their own RAM-backed storage.
 
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::process::Command;
-
 #[cfg(target_os = "macos")]
 pub(crate) use watchdog_probe::WatchdogProbe;
 
@@ -97,6 +95,11 @@ fn path_beneath(dir: &Path, mount_point: &Path) -> bool {
 ///
 /// This verification-only API does not retain the directory handle. The
 /// launcher uses `open_verified_ramdisk_dir` to keep the verified inode pinned.
+///
+/// # Errors
+///
+/// Fails if the system helpers cannot establish RAM backing within their
+/// time and output limits, or the directory fails custody checks.
 pub fn verify_ramdisk(mount_point: &Path, secrets_dir: &Path) -> Result<(), String> {
     open_verified_ramdisk_dir(mount_point, secrets_dir).map(drop)
 }
@@ -110,16 +113,7 @@ pub(crate) fn open_verified_ramdisk_dir(
     mount_point: &Path,
     secrets_dir: &Path,
 ) -> Result<OwnedFd, String> {
-    open_verified_with(mount_point, secrets_dir, |program, args| {
-        let output = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(format!("exited with {}", output.status));
-        }
-        Ok(output.stdout)
-    })
+    watchdog_probe::foreground(|probe| probe.open(mount_point, secrets_dir))
 }
 
 fn open_verified_with(
@@ -210,7 +204,6 @@ fn open_verified_dir(
     Ok(dir.into())
 }
 
-#[cfg(target_os = "macos")]
 mod watchdog_probe {
     use std::io::{ErrorKind, Read as _};
     use std::os::fd::OwnedFd;
@@ -226,6 +219,24 @@ mod watchdog_probe {
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
     const PROBE_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+    pub(super) fn foreground<T>(
+        verify: impl FnOnce(&mut WatchdogProbe) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut probe = WatchdogProbe::default();
+        let result = verify(&mut probe);
+        if let (Err(error), Some(mut child)) = (&result, probe.pending.take()) {
+            // A killed helper may still be exiting when the foreground deadline expires.
+            if let Err(e) = std::thread::Builder::new().spawn(move || {
+                if let Err(e) = child.wait() {
+                    crate::server::log(&format!("reap RAM disk helper: {e}"));
+                }
+            }) {
+                return Err(format!("{error}; start RAM disk helper reaper: {e}"));
+            }
+        }
+        result
+    }
 
     /// Verify RAM storage with bounded helper output and execution time.
     #[derive(Debug, Default)]
@@ -347,7 +358,7 @@ mod watchdog_probe {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     #[allow(clippy::unwrap_used, clippy::panic)]
     mod tests {
         use super::*;
@@ -393,6 +404,29 @@ mod watchdog_probe {
                 assert!(error.contains("helper timed out"), "{error}");
                 reap_stopped_helper(&mut probe);
             }
+        }
+
+        #[test]
+        fn foreground_probe_returns_before_a_stalled_helper_exits() {
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            // Keep the child waiting even when Child::wait closes its own stdin.
+            let input = child.stdin.take().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let foreground_thread = std::thread::spawn(move || {
+                let result = foreground::<()>(|probe| {
+                    probe.pending = Some(child);
+                    Err("helper timed out".into())
+                });
+                send.send(result).unwrap();
+            });
+            let result = receive.recv_timeout(PROBE_TIMEOUT);
+            drop(input);
+            foreground_thread.join().unwrap();
+            assert_eq!(result.unwrap().unwrap_err(), "helper timed out");
         }
     }
 }

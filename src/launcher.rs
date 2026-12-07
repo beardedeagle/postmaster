@@ -253,26 +253,6 @@ fn verify_key_freshness(failed: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Enforce the global identifier constraint on `credential_keys` up front.
-/// These raw JSON strings are later used as filenames (`dir.join(k)`) and as
-/// env-var name fragments (`{k}_FILE`); unlike env/files mode they don't pass
-/// through `resolve_all`'s `is_ident` check, so without this a key like
-/// `"../evil"` or an absolute path could escape the ramdisk-verified
-/// `secrets_dir` (path traversal) or inject an arbitrary env var name.
-/// Fail closed: validate ALL entries before any file is written or any
-/// socket is fetched, so a bad key later in the list can't leave a partial
-/// plaintext write behind.
-fn validate_credential_keys(keys: &[String]) -> Result<(), String> {
-    for k in keys {
-        if !crate::keys::is_ident(k) {
-            return Err(format!(
-                "credential key {k:?}: not a valid identifier (refusing to use as filename/env name)"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Decrypt all configured inputs. Returns the resolved (name, plaintext)
 /// pairs plus the `(name, error)` list of encrypted env values skipped
 /// under `strict: false` (consumed by `verify_key_freshness`).
@@ -505,12 +485,6 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
     let program = argv.first().ok_or("exec: empty argv")?;
     // Both the publication window and the fork inherit the blocked stop signals.
     let sig_guard = TerminationGuard::block();
-    if cfg.mode == ExecMode::Credentials {
-        if cfg.credential_keys.is_empty() {
-            return Err("credentials mode requires credential_keys".into());
-        }
-        validate_credential_keys(&cfg.credential_keys)?;
-    }
     let file_projection = cfg.mode == ExecMode::Files
         || (cfg.mode == ExecMode::Credentials && !cfg.sockets.is_empty());
     let projection = if file_projection {
@@ -681,22 +655,6 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
 mod tests {
     use super::*;
     use std::fs;
-
-    #[test]
-    fn validate_credential_keys_accepts_identifiers() {
-        assert!(validate_credential_keys(&["DB_URL".to_string()]).is_ok());
-    }
-
-    #[test]
-    fn validate_credential_keys_rejects_path_traversal_and_bad_identifiers() {
-        for bad in ["../evil", "a/b", "", "A B"] {
-            let err = validate_credential_keys(&[bad.to_string()]).unwrap_err();
-            assert!(
-                err.contains("identifier"),
-                "key {bad:?}: expected error mentioning 'identifier', got {err:?}"
-            );
-        }
-    }
 
     #[test]
     fn exec_rejects_empty_argv_instead_of_panicking() {

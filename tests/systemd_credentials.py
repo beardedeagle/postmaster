@@ -5,6 +5,7 @@ import json
 import os
 import pwd
 import shutil
+import socket as unix_socket
 import stat
 import struct
 import subprocess
@@ -23,15 +24,20 @@ def _run(*args, timeout=10, check=True, **kwargs):
     return subprocess.run(args, text=True, timeout=timeout, check=check, **kwargs)
 
 
+def _set_access_acl(path, entries):
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", *entry) for entry in entries
+    )
+    os.setxattr(path, ACL, acl)
+    return acl
+
+
 def _write_keyring(path, entries=None):
     path.write_text(KEYRING, encoding="utf-8")
     path.chmod(0o400)
     if entries is not None:
         # Linux encodes the access mask and named principals in this inode ACL.
-        acl = struct.pack("<I", 2) + b"".join(
-            struct.pack("<HHI", *entry) for entry in entries
-        )
-        os.setxattr(path, ACL, acl)
+        acl = _set_access_acl(path, entries)
         metadata = path.stat()
         if metadata.st_uid != 0 or os.getxattr(path, ACL) != acl:
             raise RuntimeError(
@@ -202,6 +208,159 @@ def _service(fixture, uid):
     )
 
 
+def _bind_config(fixture, sockets):
+    env_file = fixture / ".env"
+    digest = hashlib.sha256(env_file.read_bytes()).hexdigest()
+    config = fixture / "bind.json"
+    config.write_text(
+        json.dumps(
+            {
+                "keys": {"file": str(fixture / "source.keys")},
+                "credentials": {
+                    str(path): {
+                        "env_file": env_file.name,
+                        "key": "LABEL",
+                        "peer_user": peer,
+                        "env_file_sha256": [digest],
+                    }
+                    for path, peer in sockets
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config
+
+
+def _fetch_when_ready(daemon, binary, socket):
+    deadline = time.monotonic() + 5
+    while True:
+        result = _run(binary, "fetch", socket, timeout=2, capture_output=True, check=False)
+        if result.returncode == 0 and result.stdout == VALUE:
+            return
+        if daemon.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError(f"{socket}: daemon did not serve the credential: {result.stderr!r}")
+        time.sleep(0.05)
+
+
+def _check_bound_peer(fixture, identity, ancestor, existing_mode=None, existing_acl=None):
+    binary = fixture / "postmaster"
+    parent = ancestor / "peer"
+    socket = parent / "label.sock"
+    root_socket = ancestor / "root.sock" if existing_mode is not None else ancestor / "root/root.sock"
+    endpoints = [(socket, identity.pw_name), (root_socket, "root")]
+    config = _bind_config(fixture, endpoints)
+    with subprocess.Popen(
+        [binary, "--config", config, "--bind", "--allow-nonroot"],
+        cwd=fixture,
+        umask=0o077,
+        env={**os.environ, "RUST_MIN_STACK": str(512 * 1024)},
+    ) as daemon:
+        try:
+            _fetch_when_ready(daemon, binary, root_socket)
+            for directory, owner, mode in (
+                (ancestor, 0, existing_mode if existing_mode is not None else 0o711),
+                (parent, identity.pw_uid, 0o500),
+            ):
+                info = directory.stat()
+                if (info.st_uid, stat.S_IMODE(info.st_mode)) != (owner, mode):
+                    raise RuntimeError(f"{directory}: unexpected socket directory custody")
+            allowed = _run(
+                binary, "fetch", socket, user=identity.pw_uid, group=identity.pw_gid,
+                extra_groups=[], capture_output=True,
+            )
+            if allowed.stdout != VALUE:
+                raise RuntimeError("configured peer did not receive the raw credential")
+            if set(parent.iterdir()) != {socket}:
+                raise RuntimeError("startup left a saved entry in the peer directory")
+
+            if existing_acl is not None and os.getxattr(ancestor, ACL) != existing_acl:
+                raise RuntimeError("socket startup changed an existing search ACL")
+            if existing_mode is not None:
+                return
+
+            # Remove the filesystem restriction so the connection reaches the peer UID check.
+            parent.chmod(0o511)
+            stranger = pwd.getpwnam("nobody")
+            denied = _run(
+                sys.executable, "-I", "-c",
+                "import socket, sys; "
+                "s = socket.socket(socket.AF_UNIX); s.settimeout(2); "
+                "s.connect(sys.argv[1]); sys.stdout.buffer.write(s.recv(1024))",
+                socket, user=stranger.pw_uid, group=stranger.pw_gid,
+                extra_groups=[], capture_output=True,
+            )
+            if denied.stdout:
+                raise RuntimeError("unconfigured peer received bytes from the raw socket")
+            parent.chmod(0o500)
+        finally:
+            daemon.kill()
+            daemon.wait(timeout=5)
+    print("mixed sockets: root and configured peer served, other peer refused", flush=True)
+
+
+def _check_existing_search_access(fixture, identity):
+    grouped = fixture / "group-search"
+    grouped.mkdir()
+    os.chown(grouped, 0, identity.pw_gid)
+    grouped.chmod(0o710)
+    _check_bound_peer(fixture, identity, grouped, existing_mode=0o710)
+
+    named = fixture / "named-search"
+    named.mkdir(mode=0o700)
+    no_id = (1 << 32) - 1
+    acl = _set_access_acl(
+        named,
+        ((1, 7, no_id), (2, 1, identity.pw_uid), (4, 0, no_id),
+         (16, 1, no_id), (32, 0, no_id)),
+    )
+    _check_bound_peer(fixture, identity, named, existing_mode=0o710, existing_acl=acl)
+    print("mixed sockets: existing group and named ACL search access preserved", flush=True)
+
+
+def _check_bind_custody(fixture, identity):
+    binary = fixture / "postmaster"
+    shared = fixture / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    socket = shared / "label.sock"
+    with unix_socket.socket(unix_socket.AF_UNIX) as stale:
+        stale.bind(str(socket))
+    os.chown(socket, identity.pw_uid, identity.pw_gid)
+    original = socket.stat()
+    config = _bind_config(fixture, [(socket, None)])
+    result = _run(binary, "--config", config, "--bind", cwd=fixture, capture_output=True, check=False)
+    if result.returncode != 1 or "foreign-owned socket in a shared directory" not in result.stderr:
+        raise RuntimeError(f"daemon did not refuse the foreign socket: {result.stderr!r}")
+    if socket.stat().st_ino != original.st_ino or stat.S_IMODE(shared.stat().st_mode) != 0o1777:
+        raise RuntimeError("failed bind changed the socket or the shared directory")
+
+    os.chown(socket, 0, 0)
+    with subprocess.Popen([binary, "--config", config, "--bind"], cwd=fixture) as daemon:
+        try:
+            _fetch_when_ready(daemon, binary, socket)
+        finally:
+            daemon.kill()
+            daemon.wait(timeout=5)
+    if stat.S_IMODE(shared.stat().st_mode) != 0o1777:
+        raise RuntimeError("successful bind changed the shared directory mode")
+
+    parent = fixture / "owned"
+    parent.mkdir()
+    os.chown(parent, identity.pw_uid, identity.pw_gid)
+    parent.chmod(0o700)
+    config = _bind_config(fixture, [(parent / ("x" * 108), identity.pw_name)])
+    result = _run(binary, "--config", config, "--bind", cwd=fixture, capture_output=True, check=False)
+    if result.returncode != 1 or "bind:" not in result.stderr:
+        raise RuntimeError(f"expected an error from the bind: {result.stderr!r}")
+    info = parent.stat()
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (
+        identity.pw_uid, identity.pw_gid, 0o700,
+    ):
+        raise RuntimeError("failed bind did not restore the peer directory custody")
+    print("bind custody: shared socket policy and failed bind restoration verified", flush=True)
+
+
 def _main(binary):
     if sys.platform != "linux" or os.geteuid() != 0:
         raise SystemExit("Run this test as root on Linux with systemd")
@@ -253,6 +412,10 @@ def _main(binary):
             _run(
                 "/usr/bin/journalctl", "--no-pager", "-o", "cat", "-u", unit, check=True
             )
+        _check_bound_peer(fixture, identity, fixture / "fresh-parent")
+        _check_bound_peer(fixture, identity, fixture / "fresh-parent", existing_mode=0o711)
+        _check_existing_search_access(fixture, identity)
+        _check_bind_custody(fixture, identity)
 
 
 if __name__ == "__main__":

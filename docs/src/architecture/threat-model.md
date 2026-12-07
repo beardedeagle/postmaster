@@ -215,10 +215,14 @@ where secret material is read or written:
   mask immediately afterward, including on bind failure. Binding runs
   before serving threads start. Distinct consumer ownership domains cannot
   share a parent or sit beneath a parent controlled by another consumer.
-  Alias and dot-segment checks run before any directory or socket mutation.
-  The bind path pins the traversed directories and performs creation, ownership
-  changes, and unlinking relative to those descriptors. Trusted intermediate
-  aliases remain usable; a final-parent symlink is refused.
+  A single directory walk plans alias and dot-segment resolution and verifies
+  it when opening or creating pinned directories. Startup validates the
+  resulting ownership domains before binding. Daemon-owned ancestors
+  gain search access for peers only if Postmaster created them. The kernel
+  applies directory permissions and ACLs when a client connects. Postmaster
+  stages sockets privately and retains prior entries until serving workers
+  are ready and directory handoffs succeed. Rollback verifies entry identity
+  before removing a published socket or directory.
 
 ### Local credential transport
 

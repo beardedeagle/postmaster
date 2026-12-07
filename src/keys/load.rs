@@ -38,7 +38,7 @@ pub(super) fn open_key_file_parent(path: &Path) -> Result<OwnedFd, String> {
 /// # Errors
 ///
 /// Returns an error for an invalid path, inaccessible or untrusted ancestry,
-/// or an opened inode that fails type, ownership, permission, or ACL checks.
+/// or an opened inode that fails type, link count, ownership, permission, or ACL checks.
 pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::fs::File, String> {
     // A trailing slash or `/.` must still require a directory, as with open(path).
     let name = path
@@ -70,6 +70,12 @@ pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::f
             path.display()
         ));
     }
+    if matches!(source, KeyFileSource::File) && stat.st_nlink != 1 {
+        return Err(format!(
+            "keys file {}: refusing a hard-linked keys file",
+            path.display()
+        ));
+    }
     let euid = rustix::process::geteuid().as_raw();
     #[cfg(target_os = "linux")]
     if matches!(source, KeyFileSource::Credential) && stat.st_uid == 0 && euid != 0 {
@@ -77,8 +83,6 @@ pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::f
             .map_err(|e| format!("keys file {}: {e}", path.display()))?;
         return Ok(std::fs::File::from(fd));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = source;
 
     let mode = rustix::fs::Mode::from_bits_truncate(stat.st_mode);
     // Reject group or world accessibility. 0o077 masks both RWXG and RWXO.
