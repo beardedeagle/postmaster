@@ -148,7 +148,6 @@ impl Drop for TestPty {
         if let Some(child) = &mut self.child {
             if let Err(e) = child.kill() {
                 eprintln!("stop terminal test child: {e}");
-                return;
             }
             let deadline = Instant::now() + Duration::from_secs(1);
             loop {
@@ -158,7 +157,7 @@ impl Drop for TestPty {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     Ok(None) => {
-                        eprintln!("terminal test child did not exit after being killed");
+                        eprintln!("terminal test child did not exit before the cleanup deadline");
                         return;
                     }
                     Err(e) => {
