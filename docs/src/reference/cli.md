@@ -72,6 +72,8 @@ parent directories. One peer's parent cannot contain another peer's socket
 parent. Postmaster resolves aliases and checks these ownership domains before
 changing directories or binding sockets. Sockets for the same user can share
 a parent; root-only entries and `peer_user` resolving to uid 0 share a domain.
+In `--bind` mode, each configured socket path must end in a filename and fit
+the platform's Unix socket address limit (107 bytes on Linux, 103 on macOS).
 Postmaster plans all socket paths before creating directories or replacing
 entries. The directory walk checks ancestor ownership, writable modes, and
 macOS ACL grants. It follows trusted intermediate aliases and refuses a

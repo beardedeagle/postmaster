@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
-use std::os::unix::net::{SocketAddr, UnixListener};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode, RenameFlags, Stat};
@@ -191,8 +191,6 @@ impl BindStartup {
             }
         }
         use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
-        // Keep pathname binds within the same NUL-terminated limit as std clients.
-        SocketAddr::from_pathname(name).map_err(|e| format!("{}: bind: {e}", path.display()))?;
         let address = SocketAddrUnix::new(Path::new(name))
             .map_err(|e| format!("{}: bind: {e}", path.display()))?;
         let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)

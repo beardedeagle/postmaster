@@ -1,7 +1,7 @@
 //! Plan self-bound sockets and commit only after all listeners are ready.
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, Stat, Uid};
@@ -68,6 +68,23 @@ pub(super) type Listeners = Vec<(UnixListener, PathBuf)>;
 pub(super) fn prepare_configured(
     endpoints: Vec<(&Path, Option<u32>)>,
 ) -> Result<(PendingBind, Listeners), String> {
+    for (path, _) in &endpoints {
+        if path.file_name().is_none_or(|name| {
+            !path
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+        }) {
+            return Err(format!(
+                "{}: socket path must end with a socket file name",
+                path.display()
+            ));
+        }
+        // Clients connect using the configured path, even though staging binds by basename.
+        SocketAddr::from_pathname(path)
+            .map_err(|e| format!("{}: invalid socket address: {e}", path.display()))?;
+    }
+
     let euid = rustix::process::geteuid().as_raw();
     let plans: Vec<_> = endpoints
         .iter()

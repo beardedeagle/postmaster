@@ -160,6 +160,67 @@ fn socket_bind_rejects_duplicate_endpoints_and_replaces_stale_sockets() {
 }
 
 #[test]
+fn socket_bind_rejects_unusable_addresses_before_mutation() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    const CHILD: &str = "POSTMASTER_TEST_SOCKET_ADDRESSES";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::socket_binding::socket_bind_rejects_unusable_addresses_before_mutation",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let dir = crate::test_util::temp_dir::TestDir::new_in("socket-address", Path::new("/tmp"));
+    let stale = dir.join("old.sock");
+    drop(UnixListener::bind(&stale).unwrap());
+    let inode = fs::metadata(&stale).unwrap().ino();
+    let fresh = dir.join("new/valid.sock");
+    let long_parent = dir.join("x".repeat(108)).join("sub");
+    let overlong = long_parent.join("long.sock");
+    let directory_form = |suffix: &str| {
+        let mut path = stale.as_os_str().to_owned();
+        path.push(suffix);
+        PathBuf::from(path)
+    };
+    let checks = [
+        (directory_form("/"), "must end with a socket file name"),
+        (directory_form("/."), "must end with a socket file name"),
+        (overlong, "invalid socket address"),
+    ];
+    let results = checks.map(|(path, message)| {
+        let error = binding::bind_configured(vec![(&fresh, None), (&path, None)]).err();
+        (path, message, error)
+    });
+    for (path, expected, error) in &results {
+        assert!(
+            error.as_ref().is_some_and(|error| error.contains(expected)),
+            "{}: {results:?}",
+            path.display()
+        );
+    }
+    assert_eq!(fs::metadata(&stale).unwrap().ino(), inode);
+    assert!(!dir.join("new").exists());
+    assert!(!long_parent.exists());
+
+    if crate::test_util::root_has_trusted_owner() {
+        fs::create_dir_all(&long_parent).unwrap();
+        std::os::unix::fs::symlink(long_parent.parent().unwrap(), dir.join("alias")).unwrap();
+        let short = dir.join("alias/sub/long.sock");
+        let listeners = binding::bind_configured(vec![(&short, None)]).unwrap();
+        let _client = UnixStream::connect(&short).unwrap();
+        listeners[0].0.set_nonblocking(true).unwrap();
+        assert!(listeners[0].0.accept().is_ok());
+    }
+}
+
+#[test]
 fn socket_bind_preserves_access_and_rolls_back_the_set() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -225,10 +286,20 @@ fn socket_bind_preserves_access_and_rolls_back_the_set() {
     let original = fs::metadata(&stale).unwrap();
     let metadata = fs::metadata(&parent).unwrap();
     let fresh = dir.join("new/live.sock");
-    let bad = dir.join("later").join("x".repeat(108));
-    let error =
-        binding::bind_configured(vec![(&stale, peer), (&fresh, None), (&bad, None)]).unwrap_err();
-    assert!(error.contains("bind:"), "{error}");
+    let later = dir.join("later/other.sock");
+    let occupied = dir.join("occupied.sock");
+    fs::write(&occupied, b"existing file").unwrap();
+    let error = binding::bind_configured(vec![
+        (&stale, peer),
+        (&fresh, None),
+        (&later, None),
+        (&occupied, None),
+    ])
+    .unwrap_err();
+    assert!(
+        error.contains("refusing to replace a non-socket"),
+        "{error}"
+    );
     let restored = fs::metadata(&stale).unwrap();
     assert_eq!(
         (restored.dev(), restored.ino()),
@@ -242,6 +313,7 @@ fn socket_bind_preserves_access_and_rolls_back_the_set() {
     assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     assert!(!dir.join("new").exists());
     assert!(!dir.join("later").exists());
+    assert_eq!(fs::read(&occupied).unwrap(), b"existing file");
 
     let (mut pending, listeners) =
         binding::prepare_configured(vec![(&fresh, None), (&stale, peer)]).unwrap();
