@@ -22,7 +22,7 @@ mod acl;
 mod cleanup;
 mod key_publication;
 
-pub(crate) use cleanup::{cleanup_failed_launch, prune_stale_at};
+pub(crate) use cleanup::{cleanup_failed_launch, cleanup_written_at, prune_stale_at};
 pub use cleanup::{cleanup_written, prune_stale};
 pub(crate) use key_publication::{publish_key_file, recover_key_publication};
 
@@ -267,6 +267,17 @@ fn open_private_temporary(dir: impl AsFd, temporary: &OsStr) -> Result<OwnedFd, 
     .map_err(|e| format!("create temporary file: {e}"))
 }
 
+fn check_publication_size(len: usize) -> Result<(), String> {
+    use rustix::process::{Resource, getrlimit};
+    if getrlimit(Resource::Fsize)
+        .current
+        .is_some_and(|limit| u64::try_from(len).map_or(true, |length| length > limit))
+    {
+        return Err("value exceeds the process file-size limit".into());
+    }
+    Ok(())
+}
+
 fn publish_from(
     dir: BorrowedFd<'_>,
     name: &OsStr,
@@ -276,6 +287,7 @@ fn publish_from(
     check_destination: impl FnOnce() -> Result<Publication, String>,
 ) -> Result<fs::File, String> {
     use rustix::fs::{AtFlags, Mode, RenameFlags, renameat, renameat_with, unlinkat};
+    check_publication_size(value.len())?;
     let fd = open_private_temporary(stage, temporary)?;
     let result = (|| {
         rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|e| format!("fchmod: {e}"))?;

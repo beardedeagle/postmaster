@@ -12,7 +12,7 @@ use std::process::Command;
 use rustix::process::{WaitOptions, waitpid};
 
 use crate::launcher::TerminationGuard;
-use crate::secret_files::open_secrets_dir;
+use crate::secret_files::{cleanup_written, open_secrets_dir};
 
 /// Keep fork callbacks separate from native-library initialization in other tests.
 /// Return true when the current test completed in the isolated child process.
@@ -67,6 +67,10 @@ fn fork_monitor(
 ) -> Pid {
     let guard = TerminationGuard::block();
     let dir_fd = dir.map(|d| open_secrets_dir(d).unwrap());
+    let names: Vec<_> = names
+        .into_iter()
+        .map(|name| CString::new(name).unwrap())
+        .collect();
     // SAFETY: fork(2) in the test process. The child executes only
     // run_inner — documented async-signal-safe discipline: no
     // allocation, no stdio locks, raw syscalls only — and then exits
@@ -81,7 +85,7 @@ fn fork_monitor(
             run_inner(
                 service_pid,
                 dir_fd,
-                names,
+                &names,
                 grace,
                 poll_interval,
                 false,
@@ -130,12 +134,14 @@ fn write_dummies(dir: &Path) -> Vec<String> {
 /// assertion can't leak a stray service process — important for the
 /// TERM-ignoring service, which would otherwise outlive the test
 /// binary indefinitely.
-struct ReapOnDrop(Pid);
+struct ReapOnDrop(Option<Pid>);
 
 impl Drop for ReapOnDrop {
     fn drop(&mut self) {
-        let _ = kill_process(self.0, Signal::KILL);
-        let _ = waitpid(Some(self.0), WaitOptions::empty());
+        if let Some(pid) = self.0 {
+            let _ = kill_process(pid, Signal::KILL);
+            let _ = waitpid(Some(pid), WaitOptions::empty());
+        }
     }
 }
 
@@ -172,7 +178,7 @@ fn fork_term_ignoring_service() -> Pid {
             let pid = Pid::from_raw(child).unwrap();
             drop(ready_write);
             if let Err(error) = ready_read.read_exact(&mut [0]) {
-                drop(ReapOnDrop(pid));
+                drop(ReapOnDrop(Some(pid)));
                 panic!("service readiness: {error}");
             }
             pid
@@ -191,7 +197,7 @@ fn natural_service_death_triggers_cleanup_and_monitor_exit() {
     let names = write_dummies(&dir);
     let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
-    let _reap = ReapOnDrop(service_pid);
+    let mut reap = ReapOnDrop(Some(service_pid));
     let monitor = fork_monitor(
         service_pid,
         Some(&dir),
@@ -203,6 +209,7 @@ fn natural_service_death_triggers_cleanup_and_monitor_exit() {
     assert!(dir.join("A").exists());
     kill_process(service_pid, Signal::KILL).unwrap();
     let status = service.wait().unwrap();
+    reap.0 = None;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
 
     assert_eq!(wait_monitor_exit(monitor, Duration::from_secs(5)), 0);
@@ -227,7 +234,7 @@ fn stop_signal_is_forwarded_then_grace_then_cleanup() {
     let names = write_dummies(&dir);
     let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
-    let _reap = ReapOnDrop(service_pid);
+    let mut reap = ReapOnDrop(Some(service_pid));
     let monitor = fork_monitor(
         service_pid,
         Some(&dir),
@@ -240,6 +247,7 @@ fn stop_signal_is_forwarded_then_grace_then_cleanup() {
 
     assert_eq!(wait_monitor_exit(monitor, Duration::from_secs(5)), 0);
     let status = service.wait().unwrap();
+    reap.0 = None;
     assert_eq!(
         status.signal(),
         Some(libc::SIGTERM),
@@ -262,7 +270,7 @@ fn term_ignoring_service_is_sigkilled_after_grace() {
     let dir = tdir("grace");
     let names = write_dummies(&dir);
     let service_pid = fork_term_ignoring_service();
-    let _reap = ReapOnDrop(service_pid);
+    let mut reap = ReapOnDrop(Some(service_pid));
     let grace = Duration::from_millis(50);
     let monitor = fork_monitor(
         service_pid,
@@ -279,6 +287,7 @@ fn term_ignoring_service_is_sigkilled_after_grace() {
     let Some((_, status)) = waitpid(Some(service_pid), WaitOptions::empty()).unwrap() else {
         panic!("blocking waitpid returned no status");
     };
+    reap.0 = None;
     assert_eq!(
         status.terminating_signal(),
         Some(libc::SIGKILL),
@@ -299,12 +308,11 @@ fn term_ignoring_service_is_sigkilled_after_grace() {
 /// pair must come back fully wiped.
 #[test]
 fn wipe_pair_scrubs_both_buffers() {
-    let (k, v) = wipe_pair(
-        std::ffi::OsString::from("SECRET_NAME"),
-        std::ffi::OsString::from("s3cr3t-value"),
-    );
-    assert!(k.iter().all(|b| *b == 0), "name buffer not wiped");
-    assert!(v.iter().all(|b| *b == 0), "value buffer not wiped");
+    const NAME: &str = "SECRET_NAME";
+    const VALUE: &str = "s3cr3t-value";
+    let (k, v) = wipe_pair(NAME.into(), VALUE.into());
+    assert_eq!(k, [0; NAME.len()], "name buffer not wiped");
+    assert_eq!(v, [0; VALUE.len()], "value buffer not wiped");
 }
 
 /// Uniform semantics (design decision 4): the monitor runs even in
@@ -317,7 +325,7 @@ fn env_mode_monitor_with_no_files_exits_on_service_death() {
     }
     let mut service = spawn_sleeping_service();
     let service_pid = Pid::from_child(&service);
-    let _reap = ReapOnDrop(service_pid);
+    let mut reap = ReapOnDrop(Some(service_pid));
     let monitor = fork_monitor(
         service_pid,
         None,
@@ -328,6 +336,7 @@ fn env_mode_monitor_with_no_files_exits_on_service_death() {
 
     kill_process(service_pid, Signal::TERM).unwrap();
     let status = service.wait().unwrap();
+    reap.0 = None;
     assert_eq!(status.signal(), Some(libc::SIGTERM));
 
     assert_eq!(wait_monitor_exit(monitor, Duration::from_secs(5)), 0);
@@ -428,7 +437,7 @@ fn poll_fallback_cleans_after_parent_exit_before_reaping() {
         _ => {}
     }
     let service_pid = Pid::from_raw(service_raw).unwrap();
-    let _reap = ReapOnDrop(service_pid);
+    let _reap = ReapOnDrop(Some(service_pid));
     drop(report_write);
     drop(ready_read);
     drop(ready_write);

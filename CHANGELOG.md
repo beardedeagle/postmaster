@@ -37,8 +37,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Setup reads input directly into zeroizing buffers without a global stdin
   read-ahead buffer and preserves queued confirmation and secret values.
   Setup publishes complete key files with owner-only permissions and reclaims
-  verified staging left by an interrupted setup. Forced replacement checks
-  that the original inode still occupies the destination before publishing.
+  verified staging left by an interrupted setup using records in the private
+  setup keys directory. Forced replacement locks the existing inode and checks
+  that it still occupies the destination before publishing.
 - Authorizes daemon dotenv files against trusted `env_file_sha256` hashes
   before parsing or decryption, at startup and on every fetch. Multiple hashes
   support staged rotation without changing the dotenvx ciphertext format.

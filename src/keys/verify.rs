@@ -16,19 +16,15 @@ use std::path::Path;
 /// itself invokes `/usr/bin/codesign`. Self-verifying codesign with
 /// codesign is circular — a compromised codesign would vouch for
 /// itself. The verifier trusts the system's SIP protection for that tool.
+///
+/// # Errors
+///
+/// Returns an error when the file fails its platform trust checks or signature
+/// verification fails, exceeds its output limit, or times out.
 pub fn verify_external_binary(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/usr/bin/codesign")
-            .args(["-v", path.to_str().unwrap_or("")])
-            .output()
-            .map_err(|e| format!("{}: codesign verification failed: {e}", path.display()))?;
-        if !out.status.success() {
-            return Err(format!(
-                "{}: code signature verification failed (binary trust boundary)",
-                path.display()
-            ));
-        }
+        crate::ramdisk::verify_macos_signature(path)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -60,8 +56,8 @@ pub fn verify_external_binary(path: &Path) -> Result<(), String> {
                 path.display()
             ));
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]

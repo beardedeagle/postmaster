@@ -106,6 +106,11 @@ exposure. See [Private-key environment variables](../architecture/threat-model.m
   Monitor and cleanup diagnostics borrow stderr through rustix's safe stdio
   wrapper and write without allocation or stdio locks.
 
+The child scrubs inherited projected environment buffers in place and
+retains their allocations until process exit. The launcher prepares
+NUL-terminated file names before the fork so cleanup passes those names
+directly to descriptor-relative operations.
+
 rustix 1.x provides
 `pidfd_open`/`pidfd_send_signal` (Linux-only) and `poll`. If an event watch is
 unavailable, the monitor checks that its expected parent is still the service,
@@ -155,7 +160,7 @@ the watch.
 
 | Vector | Description | Mitigation |
 |--------|-------------|------------|
-| Fork in a threaded process | The child inherits locked malloc/stdio state | The production launcher is single-threaded at fork. The monitor first scrubs and frees projected env pairs; this exception requires that single-threaded parent. Test children pass an empty pair list. The loop then uses the syscall set documented in `monitor.rs`, without allocation or stdio locks, and exits via `_exit`/`exit_group` |
+| Fork in a threaded process | The child inherits locked allocator or stdio state | The child wipes projected env pairs without freeing them, uses the native calls documented in `monitor.rs` with prepared names, and exits via `_exit`/`exit_group` |
 | Invalid `sigset_t` | Uninitialized set passed to sigwait/sigpending | `KernelSigSet::empty()` (rustix) / `zeroed()` + `sigemptyset` (libc) |
 | Blocking sigwait hang | `sigwait` blocks until a set member is pending | Called only after `sigpending` shows a member pending — single-threaded, so nothing else can dequeue it first |
 | Mask clobber | Restoring a mask never captured | Linux guard stores `None` on block failure (logged); restore then no-ops |

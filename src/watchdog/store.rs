@@ -411,16 +411,20 @@ impl Gate<'_> {
     ///
     /// # Errors
     /// Fails on untrusted file metadata or an unsuccessful unlink.
-    pub fn cleanup_names(&self, fd: impl AsFd, names: &[String]) -> Result<(), Errno> {
+    pub fn cleanup_names(
+        &self,
+        fd: impl AsFd,
+        names: impl Iterator<Item = impl rustix::path::Arg + Copy>,
+    ) -> Result<(), Errno> {
         let fd = fd.as_fd();
         for name in names {
-            match fs::statat(fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            match fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(info) if private(&info, self.0.uid) => {}
                 Ok(_) => return Err(Errno::PERM),
                 Err(Errno::NOENT) => continue,
                 Err(e) => return Err(e),
             }
-            match fs::unlinkat(fd, name.as_str(), AtFlags::empty()) {
+            match fs::unlinkat(fd, name, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => {}
                 Err(e) => return Err(e),
             }

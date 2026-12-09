@@ -1,18 +1,13 @@
 use super::*;
-use crate::adapter::KeyNaming;
-use crate::test_util::ENV_LOCK;
+use crate::test_util::{env_case, run_env_case, temp_dir::TestDir};
 
 #[cfg(target_os = "macos")]
 #[test]
 fn default_keys_dir_uses_only_nonempty_home() {
-    const EXPECTED: &str = "POSTMASTER_TEST_DEFAULT_KEYS_DIR";
-    if let Some(expected) = std::env::var_os(EXPECTED) {
+    if let Some(expected) = env_case() {
         assert_eq!(default_keys_dir(), PathBuf::from(expected));
         return;
     }
-
-    let thread = std::thread::current();
-    let test_name = thread.name().unwrap();
     for (home, expected) in [
         (None, "/var/lib/postmaster"),
         (Some(""), "/var/lib/postmaster"),
@@ -21,19 +16,11 @@ fn default_keys_dir_uses_only_nonempty_home() {
             "/postmaster-test-home/Library/Application Support/postmaster",
         ),
     ] {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args(["--exact", test_name]).env(EXPECTED, expected);
-        command.env_remove("HOME");
-        if let Some(home) = home {
-            command.env("HOME", home);
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "HOME={home:?}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+        run_env_case(expected, |command| {
+            if let Some(home) = home {
+                command.env("HOME", home);
+            }
+        });
     }
 }
 
@@ -44,81 +31,53 @@ fn env_only_cfg() -> ExecConfig {
 
 #[test]
 fn verify_key_sources_uses_from_env_predicate() {
-    // Verification must admit exactly what KeyRing::from_env admits. A
-    // prefix-substring collision like DOTENV_PRIVATE_KEYFOO is NOT a key var, so
-    // with only such a var set, verification must fail.
-    let _guard = ENV_LOCK.lock().unwrap();
-    let cfg = env_only_cfg();
-    let bogus = "DOTENV_PRIVATE_KEYFOO_PMVERIFY";
-    let valid = "DOTENV_PRIVATE_KEY_PMVERIFY";
+    const VALID: &str = "DOTENV_PRIVATE_KEY_PMVERIFY";
+    const BOGUS: &str = "DOTENV_PRIVATE_KEYFOO_PMVERIFY";
 
-    // Positive leg: an exact `PREFIX_<suffix>` var passes. Robust
-    // against any valid key vars ambient in the test runner's own
-    // environment.
-    // SAFETY: set_var/remove_var are unsafe on edition 2024 (not
-    // thread-safe). Serialized via the process-wide ENV_LOCK
-    // (crate::test_util) shared by every env-mutating test.
-    unsafe {
-        std::env::set_var(valid, "aa".repeat(32));
+    if let Some(case) = env_case() {
+        let result = verify_key_sources(&env_only_cfg(), &[]);
+        if case == "valid prefix" {
+            assert!(
+                result.is_ok(),
+                "an exact PREFIX_<suffix> variable must pass verification"
+            );
+        } else {
+            assert_eq!(case, "prefix collision");
+            let err = result.expect_err("a prefix-substring variable must fail verification");
+            assert!(err.contains("environment:"), "{err}");
+        }
+        return;
     }
-    assert!(
-        verify_key_sources(&cfg, &[]).is_ok(),
-        "an exact PREFIX_<suffix> variable must pass verification"
-    );
-
-    // Negative leg: only a prefix-substring collision remains.
-    unsafe {
-        std::env::remove_var(valid);
-        std::env::set_var(bogus, "aa".repeat(32));
-    }
-    let res = verify_key_sources(&cfg, &[]);
-    unsafe {
-        std::env::remove_var(bogus);
-    }
-    // Guard against an ambient valid key var in the test runner's
-    // own environment (e.g. DOTENV_PRIVATE_KEY exported in CI): if
-    // one is present, the negative leg is not observable — skip
-    // rather than flake. A concurrent test cannot be the source:
-    // every env-mutating test holds the shared ENV_LOCK. Only the
-    // Env prefix counts here: this config requires Env naming alone.
-    let any_valid = std::env::vars()
-        .any(|(k, _)| crate::keys::is_key_var_name(KeyNaming::Env.key_prefix(), &k));
-    if !any_valid {
-        let err = res.expect_err("a prefix-substring variable must fail verification");
-        assert!(err.contains("environment:"), "{err}");
+    for (case, variable) in [("valid prefix", VALID), ("prefix collision", BOGUS)] {
+        run_env_case(case, |command| {
+            command.env(variable, "aa".repeat(32));
+        });
     }
 }
 
 #[test]
 fn verify_key_sources_credential_rejects_symlink() {
-    // Rechecks must reject symlinks just as runtime loading does.
-    use std::os::unix::fs::PermissionsExt;
-    let d = crate::test_util::temp_dir::TestDir::new("mod");
-    let cred_dir = d.join("creds");
-    fs::create_dir_all(&cred_dir).unwrap();
-    let real = d.join("real-keys");
-    fs::write(&real, format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32))).unwrap();
-    fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
-    std::os::unix::fs::symlink(&real, cred_dir.join("link-keys")).unwrap();
+    if env_case().is_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TestDir::new("verify-symlink");
+        let cred_dir = dir.join("creds");
+        fs::create_dir(&cred_dir).unwrap();
+        let real = dir.join("real-keys");
+        fs::write(&real, format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32))).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, cred_dir.join("link-keys")).unwrap();
+        run_env_case("symlinked credential", |command| {
+            command.env("CREDENTIALS_DIRECTORY", &cred_dir);
+        });
+        return;
+    }
 
     let cfg: ExecConfig = serde_json::from_str(
         r#"{"mode":"env","keys":[{"credential":"link-keys"}],"env_files":["/x/.env"]}"#,
     )
     .unwrap();
-
-    // SAFETY: set_var/remove_var are unsafe on edition 2024 (not
-    // thread-safe). Serialized via the process-wide ENV_LOCK
-    // (crate::test_util) shared by every env-mutating test.
-    let _guard = ENV_LOCK.lock().unwrap();
-    unsafe {
-        std::env::set_var("CREDENTIALS_DIRECTORY", &cred_dir);
-    }
-    let res = verify_key_sources(&cfg, &[]);
-    unsafe {
-        std::env::remove_var("CREDENTIALS_DIRECTORY");
-    }
-    let _ = fs::remove_dir_all(&d);
-    let err = res.expect_err("a symlinked credential must fail verification");
+    let err =
+        verify_key_sources(&cfg, &[]).expect_err("a symlinked credential must fail verification");
     assert!(err.contains("symlink"), "{err}");
 }
 
@@ -126,28 +85,39 @@ fn verify_key_sources_credential_rejects_symlink() {
 fn native_key_files_verification_follows_runtime_fallback_and_credential_custody() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = crate::test_util::temp_dir::TestDir::new("verify-fallback");
-    let fallback = dir.join("fallback");
+    let Some(case) = env_case() else {
+        let dir = TestDir::new("verify-fallback");
+        let fallback = dir.join("fallback");
+        fs::write(
+            &fallback,
+            format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32)),
+        )
+        .unwrap();
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o600)).unwrap();
+        run_env_case("unset directory", |command| {
+            command.current_dir(&dir);
+        });
+        run_env_case("configured directory", |command| {
+            command
+                .current_dir(&dir)
+                .env("CREDENTIALS_DIRECTORY", dir.as_os_str());
+        });
+        return;
+    };
+
+    let dir = std::env::current_dir().unwrap();
     let credential = dir.join("credential");
-    fs::write(
-        &fallback,
-        format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32)),
-    )
-    .unwrap();
-    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o600)).unwrap();
     let mut cfg: ExecConfig = serde_json::from_value(serde_json::json!({
         "mode": "env", "env_files": ["/x/.env"],
-        "keys": [{"credential": "credential"}, {"file": fallback}]
+        "keys": [{"credential": "credential"}, {"file": dir.join("fallback")}]
     }))
     .unwrap();
-    let _guard = ENV_LOCK.lock().unwrap();
-    let original = std::env::var_os("CREDENTIALS_DIRECTORY");
-    // SAFETY: environment mutations are serialized by ENV_LOCK.
-    unsafe { std::env::remove_var("CREDENTIALS_DIRECTORY") };
     verify_key_sources(&cfg, &[]).unwrap();
-    // SAFETY: ENV_LOCK remains held.
-    unsafe { std::env::set_var("CREDENTIALS_DIRECTORY", dir.as_os_str()) };
-    verify_key_sources(&cfg, &[]).unwrap();
+    if case == "unset directory" {
+        return;
+    }
+
+    assert_eq!(case, "configured directory");
     fs::write(&credential, b"private").unwrap();
     fs::set_permissions(&credential, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
@@ -158,29 +128,29 @@ fn native_key_files_verification_follows_runtime_fallback_and_credential_custody
     fs::set_permissions(&credential, fs::Permissions::from_mode(0o400)).unwrap();
     cfg.keys.push(KeySourceSpec::File(dir.join("unreachable")));
     verify_key_sources(&cfg, &[]).unwrap();
-    // SAFETY: ENV_LOCK remains held while restoring the original environment.
-    unsafe {
-        if let Some(value) = original {
-            std::env::set_var("CREDENTIALS_DIRECTORY", value);
-        } else {
-            std::env::remove_var("CREDENTIALS_DIRECTORY");
-        }
-    }
+}
+
+fn ensure_keys_file_with_control(path: &Path, force: bool, unattended: bool) -> Result<(), String> {
+    use std::os::fd::AsFd as _;
+    let control_dir = TestDir::new("key-publication-control");
+    let control = crate::secret_files::open_secrets_dir(&control_dir)
+        .map_err(|error| format!("open test control directory: {error}"))?;
+    ensure_keys_file(path, force, unattended, control.as_fd())
 }
 
 #[test]
 fn ensure_keys_file_force_unattended_fails_closed() {
-    // --force re-prompts for contents, which unattended mode cannot do — fail
-    // closed rather than silently skipping the re-create the operator asked for.
-    use std::os::unix::fs::PermissionsExt;
-    let d = crate::test_util::temp_dir::TestDir::new("mod");
-    let keys = d.join(".env.keys");
+    // --force re-prompts for contents, which unattended mode cannot do.
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TestDir::new("mod");
+    let keys = dir.join(".env.keys");
     let contents = format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32));
     fs::write(&keys, &contents).unwrap();
     fs::set_permissions(&keys, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let err = ensure_keys_file(&keys, true, true).expect_err("force + unattended must fail closed");
-    let verification = ensure_keys_file(&keys, false, true);
+    let err = ensure_keys_file_with_control(&keys, true, true)
+        .expect_err("force + unattended must fail closed");
+    let verification = ensure_keys_file_with_control(&keys, false, true);
     if crate::test_util::root_has_trusted_owner() {
         assert!(err.contains("unattended"), "{err}");
         verification.expect("valid file must verify without force");
@@ -189,7 +159,6 @@ fn ensure_keys_file_force_unattended_fails_closed() {
         assert_eq!(verification.unwrap_err(), err);
     }
     assert_eq!(fs::read_to_string(&keys).unwrap(), contents);
-    let _ = fs::remove_dir_all(&d);
 }
 
 fn bundle_only_cfg() -> ExecConfig {
@@ -199,78 +168,48 @@ fn bundle_only_cfg() -> ExecConfig {
 
 fn mixed_cfg() -> ExecConfig {
     serde_json::from_str(
-            r#"{"mode":"env","keys":["environment"],"env_files":["/x/.env"],"bundle_files":["/x/s.json"]}"#,
-        )
-        .unwrap()
-}
-
-/// True when a valid key var for `prefix` exists that this test did
-/// NOT set itself (i.e. ambient in the runner's own environment).
-fn ambient_key_var(prefix: &str, mine: &[&str]) -> bool {
-    std::env::vars()
-        .any(|(k, _)| !mine.contains(&k.as_str()) && crate::keys::is_key_var_name(prefix, &k))
+        r#"{"mode":"env","keys":["environment"],"env_files":["/x/.env"],"bundle_files":["/x/s.json"]}"#,
+    )
+    .unwrap()
 }
 
 #[test]
 fn verify_key_sources_requires_each_required_naming() {
-    // The compounding half of the bundle-ring gap: verification used
-    // to accept EITHER prefix for the environment source, so an
-    // env-files-only config passed with only POSTMASTER_KEY present
-    // (then failed at exec), and a bundle-only config failed despite
-    // its POSTMASTER_KEY being right there. Every required naming
-    // must now be present.
-    //
-    // SAFETY: set_var/remove_var are unsafe on edition 2024 (not
-    // thread-safe). Serialized via the process-wide ENV_LOCK
-    // (crate::test_util) shared by every env-mutating test.
-    let _guard = ENV_LOCK.lock().unwrap();
-    let dotenv = "DOTENV_PRIVATE_KEY_PMREQUIRED";
-    let bundle = "POSTMASTER_KEY_PMREQUIRED";
-    let key_hex = "aa".repeat(32);
-    unsafe {
-        std::env::remove_var(dotenv);
-        std::env::remove_var(bundle);
-    }
-
-    // bundle-only config + its POSTMASTER_KEY present → passes.
-    unsafe {
-        std::env::set_var(bundle, &key_hex);
-    }
-    assert!(
-        verify_key_sources(&bundle_only_cfg(), &[]).is_ok(),
-        "a bundle config's own POSTMASTER_KEY must satisfy verification"
-    );
-
-    // env-only config + only bundle material → fails (the old lie).
-    let res = verify_key_sources(&env_only_cfg(), &[]);
-    if !ambient_key_var(KeyNaming::Env.key_prefix(), &[dotenv, bundle]) {
-        let err = res.expect_err("POSTMASTER_KEY must not satisfy an env-only config");
-        assert!(err.contains("DOTENV_PRIVATE_KEY"), "{err}");
-    }
-
-    // mixed config with only ONE of the two required namings → fails.
-    unsafe {
-        std::env::remove_var(bundle);
-        std::env::set_var(dotenv, &key_hex);
-    }
-    let res = verify_key_sources(&mixed_cfg(), &[]);
-    if !ambient_key_var(KeyNaming::Bundle.key_prefix(), &[dotenv, bundle]) {
-        let err = res.expect_err("a mixed config requires POSTMASTER_KEY too");
-        assert!(err.contains("POSTMASTER_KEY"), "{err}");
-    }
-
-    // mixed config with both required namings present → passes.
-    unsafe {
-        std::env::set_var(bundle, &key_hex);
-    }
-    assert!(
-        verify_key_sources(&mixed_cfg(), &[]).is_ok(),
-        "both required namings present must pass"
-    );
-
-    unsafe {
-        std::env::remove_var(dotenv);
-        std::env::remove_var(bundle);
+    const DOTENV: &str = "DOTENV_PRIVATE_KEY_PMREQUIRED";
+    const BUNDLE: &str = "POSTMASTER_KEY_PMREQUIRED";
+    match env_case().as_deref() {
+        Some("bundle only") => {
+            assert!(
+                verify_key_sources(&bundle_only_cfg(), &[]).is_ok(),
+                "a bundle config's own POSTMASTER_KEY must satisfy verification"
+            );
+            let err = verify_key_sources(&env_only_cfg(), &[])
+                .expect_err("POSTMASTER_KEY must not satisfy an env-only config");
+            assert!(err.contains("DOTENV_PRIVATE_KEY"), "{err}");
+        }
+        Some("dotenv only") => {
+            let err = verify_key_sources(&mixed_cfg(), &[])
+                .expect_err("a mixed config requires POSTMASTER_KEY too");
+            assert!(err.contains("POSTMASTER_KEY"), "{err}");
+        }
+        Some("both") => {
+            assert!(
+                verify_key_sources(&mixed_cfg(), &[]).is_ok(),
+                "both required namings present must pass"
+            );
+        }
+        Some(case) => panic!("unexpected key source case {case:?}"),
+        None => {
+            for (case, variables) in [
+                ("bundle only", &[BUNDLE][..]),
+                ("dotenv only", &[DOTENV][..]),
+                ("both", &[DOTENV, BUNDLE][..]),
+            ] {
+                run_env_case(case, |command| {
+                    command.envs(variables.iter().map(|name| (name, "aa".repeat(32))));
+                });
+            }
+        }
     }
 }
 
@@ -281,7 +220,7 @@ fn ensure_keys_dir_creates_0700_and_corrects_wide_modes() {
     // Canonicalize the temp base: on macOS it sits under /var →
     // /private/var, and the directory-prefix walk would refuse
     // the symlinked /var component for reasons unrelated to this test.
-    let d = crate::test_util::temp_dir::TestDir::new("mod");
+    let d = TestDir::new("mod");
 
     let created = d.join("new-keys");
     ensure_keys_dir(&created).expect("create should succeed");
@@ -303,7 +242,7 @@ fn ensure_keys_dir_creates_0700_and_corrects_wide_modes() {
 fn ensure_keys_dir_clears_existing_and_inherited_acl_grants() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = crate::test_util::temp_dir::TestDir::new("key-dir-acl");
+    let dir = TestDir::new("key-dir-acl");
     assert!(
         std::process::Command::new("/bin/chmod")
             .args(["+a", "everyone allow list,directory_inherit"])
@@ -340,7 +279,7 @@ fn ensure_keys_dir_refuses_a_symlinked_prefix() {
     // them before anything is created. Canonicalize the temp base (macOS /var →
     // /private/var) so the walk reaches OUR planted symlink instead of refusing the
     // OS-provided /var component first.
-    let d = crate::test_util::temp_dir::TestDir::new("mod");
+    let d = TestDir::new("mod");
     let real = d.join("real");
     fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, d.join("link")).unwrap();
@@ -361,17 +300,17 @@ fn ensure_keys_file_corrects_mode_and_missing_unattended_fails() {
     // A 0644 keys file is corrected to 0600; a missing file in unattended mode
     // fails closed (no prompt).
     use std::os::unix::fs::PermissionsExt;
-    let d = crate::test_util::temp_dir::TestDir::new("mod");
+    let d = TestDir::new("mod");
     let keys = d.join(".env.keys");
     let contents = format!("DOTENV_PRIVATE_KEY={}\n", "11".repeat(32));
     fs::write(&keys, &contents).unwrap();
     fs::set_permissions(&keys, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let verification = ensure_keys_file(&keys, false, true);
+    let verification = ensure_keys_file_with_control(&keys, false, true);
     let mode = fs::metadata(&keys).unwrap().permissions().mode() & 0o777;
 
     let missing = d.join("absent.keys");
-    let err = ensure_keys_file(&missing, false, true)
+    let err = ensure_keys_file_with_control(&missing, false, true)
         .expect_err("missing file + unattended must fail closed");
     if crate::test_util::root_has_trusted_owner() {
         verification.expect("verify/correct should succeed");
@@ -391,12 +330,12 @@ fn ensure_keys_file_corrects_mode_and_missing_unattended_fails() {
 #[test]
 fn keys_files_reject_linked_special_and_foreign_inodes_before_mutation() {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = crate::test_util::temp_dir::TestDir::new("key-custody");
+    let dir = TestDir::new("key-custody");
     let path = dir.join("keys");
     fs::write(&path, b"unchanged").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     fs::hard_link(&path, dir.join("link")).unwrap();
-    assert!(ensure_keys_file(&path, false, true).is_err());
+    assert!(ensure_keys_file_with_control(&path, false, true).is_err());
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o644
@@ -409,13 +348,13 @@ fn keys_files_reject_linked_special_and_foreign_inodes_before_mutation() {
             .unwrap()
             .success()
     );
-    assert!(ensure_keys_file(&path, false, true).is_err());
+    assert!(ensure_keys_file_with_control(&path, false, true).is_err());
     if rustix::process::geteuid().is_root() {
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"foreign").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         rustix::fs::chown(&path, Some(rustix::fs::Uid::from_raw(65534)), None).unwrap();
-        assert!(ensure_keys_file(&path, false, true).is_err());
+        assert!(ensure_keys_file_with_control(&path, false, true).is_err());
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o644

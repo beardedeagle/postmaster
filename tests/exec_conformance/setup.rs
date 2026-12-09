@@ -10,8 +10,17 @@ use std::process::{Command, Stdio};
 use crate::common;
 
 fn setup_command(dir: &std::path::Path, force: bool) -> Command {
+    setup_command_for(dir, &dir.join(".env.keys"), force)
+}
+
+fn setup_command_for(dir: &std::path::Path, key: &std::path::Path, force: bool) -> Command {
     let config = dir.join("setup.json");
-    std::fs::write(&config, serde_json::json!({"mode":"env", "keys":[{"file":dir.join(".env.keys")}], "env_files":[dir.join(".env")]}).to_string()).unwrap();
+    std::fs::write(
+        &config,
+        serde_json::json!({"mode":"env", "keys":[{"file":key}], "env_files":[dir.join(".env")]})
+            .to_string(),
+    )
+    .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
     command
         .args(["setup", "--config"])
@@ -131,6 +140,42 @@ fn size_limited_first_publication_leaves_no_key_file_or_staging() {
             .as_encoded_bytes()
             .starts_with(b".postmaster-")
     }));
+}
+
+#[test]
+fn setup_accepts_a_key_named_like_the_previous_staging_directory() {
+    let dir = common::tmpdir("setup-staging-name");
+    std::fs::create_dir(dir.join("provisioning")).unwrap();
+    let key = dir.join(format!(
+        ".postmaster-key-{}",
+        rustix::process::geteuid().as_raw()
+    ));
+    let input = dir.join("input");
+    for (force, text) in [(false, "11".repeat(32)), (true, "22".repeat(32))] {
+        let setup = setup_command_for(&dir, &key, force);
+        let contents = format!("DOTENV_PRIVATE_KEY={text}\n");
+        std::fs::write(&input, format!("y\n{contents}")).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "umask 0777 && exec \"$@\"", "postmaster-test"])
+            .arg(setup.get_program())
+            .args(setup.get_args())
+            .stdin(std::fs::File::open(&input).unwrap());
+        let output = common::bounded_output(command);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), contents);
+        assert_eq!(key.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(
+            std::fs::read_dir(dir.join("provisioning"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
 }
 
 #[test]

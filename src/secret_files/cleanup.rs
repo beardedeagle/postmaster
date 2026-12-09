@@ -4,6 +4,8 @@ use std::ffi::OsStr;
 use std::os::fd::AsFd;
 use std::path::Path;
 
+use rustix::path::Arg;
+
 use super::{MANAGED_SENTINEL, check_file, open_secrets_dir, read_dir_names, validate_projection};
 
 /// Unlink the named entries beneath the pinned secrets-dir fd
@@ -14,15 +16,25 @@ use super::{MANAGED_SENTINEL, check_file, open_secrets_dir, read_dir_names, vali
 /// caller must only push names of successfully-written secret files
 /// here; an already-vanished entry is ignored.
 pub fn cleanup_written(dir_fd: impl AsFd, names: &[String]) {
+    cleanup_written_at(
+        dir_fd,
+        names.iter().map(|name| (name.as_str(), name.as_bytes())),
+    );
+}
+
+pub(crate) fn cleanup_written_at<'name>(
+    dir_fd: impl AsFd,
+    names: impl Iterator<Item = (impl Arg, &'name [u8])>,
+) {
     let dir_fd = dir_fd.as_fd();
-    for name in names {
+    for (name, label) in names {
         if let Err(error) = rustix::fs::unlinkat(dir_fd, name, rustix::fs::AtFlags::empty())
             && error != rustix::io::Errno::NOENT
         {
             // The monitor also calls this after fork: use no allocation or stdio locks.
             let stderr = rustix::stdio::stderr();
             let _ = rustix::io::write(stderr, b"postmaster: cleanup: could not unlink ");
-            let _ = rustix::io::write(stderr, name.as_bytes());
+            let _ = rustix::io::write(stderr, label);
             let _ = rustix::io::write(stderr, b"\n");
         }
     }

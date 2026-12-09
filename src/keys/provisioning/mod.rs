@@ -5,6 +5,7 @@
 //! commands, plus the key-provisioning helpers they depend on.
 
 use std::fs;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::exec_config::{ExecConfig, KeySourceSpec, validate_key_file_path};
@@ -42,7 +43,7 @@ fn default_keys_dir() -> PathBuf {
 /// Create a 0700 keys directory, or check the existing directory's ownership
 /// and remove group or other access, including macOS extended ACLs.
 #[allow(clippy::print_stderr)]
-fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
+fn ensure_keys_dir(keys_dir: &Path) -> Result<OwnedFd, String> {
     if keys_dir.exists() {
         // Open the directory itself and work on the fd throughout:
         // O_DIRECTORY|O_NOFOLLOW rejects symlinks and non-directories at open, and
@@ -83,7 +84,7 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
         crate::secret_files::clear_file_acl(&dir_fd)
             .map_err(|e| format!("{}: {e}", keys_dir.display()))?;
         log(&format!("{}: keys directory verified", keys_dir.display()));
-        return Ok(());
+        return Ok(dir_fd);
     }
 
     // Create the directory with 0700. create_dir_all follows intermediate symlinks, so
@@ -130,7 +131,7 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
         "{}: keys directory created with 0700",
         keys_dir.display()
     ));
-    Ok(())
+    Ok(dir_fd)
 }
 
 /// Check an owned, regular key file and remove group or other access.
@@ -140,14 +141,19 @@ fn ensure_keys_dir(keys_dir: &Path) -> Result<(), String> {
 /// `--force` prompts for replacement contents after checking the existing file's
 /// custody. The check does not parse the file.
 #[allow(clippy::print_stderr)]
-fn ensure_keys_file(path: &Path, force: bool, unattended: bool) -> Result<(), String> {
+fn ensure_keys_file(
+    path: &Path,
+    force: bool,
+    unattended: bool,
+    control: BorrowedFd<'_>,
+) -> Result<(), String> {
     use crate::secret_files::{publish_key_file, recover_key_publication};
     use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
-    use std::os::fd::AsFd as _;
     validate_key_file_path(path)?;
+    let name = super::load::key_file_name(path)?;
     let dir_fd = super::load::open_key_file_parent(path)?;
-    let name = path.file_name().ok_or("keys path requires a filename")?;
-    recover_key_publication(dir_fd.as_fd()).map_err(|e| format!("{}: {e}", path.display()))?;
+    recover_key_publication(dir_fd.as_fd(), control)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     let original = match openat(
         &dir_fd,
         name,
@@ -234,9 +240,10 @@ fn ensure_keys_file(path: &Path, force: bool, unattended: bool) -> Result<(), St
     }
     publish_key_file(
         dir_fd.as_fd(),
+        control,
         name,
         contents.as_bytes(),
-        original.as_ref().map(|(_, stat)| *stat),
+        original.as_ref().map(|(fd, stat)| (fd.as_fd(), *stat)),
     )
     .map_err(|e| format!("{}: {e}", path.display()))?;
     if original.is_some() {

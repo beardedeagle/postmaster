@@ -1,6 +1,7 @@
 //! `postmaster setup` command path.
 
 use std::collections::HashSet;
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
@@ -63,12 +64,12 @@ pub fn setup(
 
     // Step 1: Create or verify keys directory
     let keys_dir = keys_dir_override.unwrap_or_else(default_keys_dir);
-    ensure_keys_dir(&keys_dir)?;
+    let control = ensure_keys_dir(&keys_dir)?;
 
     // Step 2: Check custody or create key files for file-source keys
     for spec in &cfg.keys {
         if let KeySourceSpec::File(path) = spec {
-            ensure_keys_file(path, force, unattended)?;
+            ensure_keys_file(path, force, unattended, control.as_fd())?;
         }
     }
 
