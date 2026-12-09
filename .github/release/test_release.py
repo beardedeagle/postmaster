@@ -489,6 +489,15 @@ if "build" in args:
     def test_publication_requires_verified_downloads_and_preserves_existing_release(
         self,
     ):
+        self.commit = self.init_source()
+        moved = release.git(
+            self.root, "-c", "user.name=Release test", "-c", "user.email=release@example.invalid",
+            "commit-tree", "HEAD^{tree}", "-m", "moved tag",
+        )
+        server = self.root / "server"
+        remote = server / "beardedeagle/postmaster.git"
+        remote.parent.mkdir(parents=True)
+        release.git(self.root, "clone", "--quiet", "--bare", ".", str(remote))
         directory = self.root / "dist"
         directory.mkdir()
         for name in release.archive_names(self.tag):
@@ -498,7 +507,7 @@ if "build" in args:
         tools.mkdir()
         fake = tools / "gh"
         fake.write_text("""#!/usr/bin/env python3
-import json, os, shutil, sys
+import json, os, shutil, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 with Path(os.environ["GH_TEST_LOG"]).open("a") as log:
@@ -513,6 +522,9 @@ if args[:2] == ["release", "download"]:
         (target / "release.json").write_text("{}")
     if os.environ.get("GH_TEST_MISSING"):
         (target / os.environ["GH_TEST_MISSING"]).unlink()
+    if os.environ.get("GH_TEST_MOVE_TAG"):
+        subprocess.run(["git", "-C", os.environ["GH_TEST_REMOTE"], "update-ref",
+                        f"refs/tags/{args[2]}", os.environ["GH_TEST_MOVED_SHA"]], check=True)
 if args[:2] == ["attestation", "verify"] and Path(args[2]).name == os.environ.get("GH_TEST_BAD_ATTESTATION"):
     sys.exit(1)
 """)
@@ -522,7 +534,10 @@ if args[:2] == ["attestation", "verify"] and Path(args[2]).name == os.environ.ge
             "PATH": str(tools) + os.pathsep + os.environ["PATH"],
             "GH_TEST_LOG": str(log),
             "GH_TEST_ASSETS": str(directory),
+            "GH_TEST_REMOTE": str(remote),
+            "GH_TEST_MOVED_SHA": moved,
             "GITHUB_REPOSITORY": "beardedeagle/postmaster",
+            "GITHUB_SERVER_URL": str(server),
             "GITHUB_SHA": self.commit,
             "GITHUB_REF": "refs/heads/main",
             "JUST_NO_DOTENV": "true",
@@ -565,8 +580,38 @@ if args[:2] == ["attestation", "verify"] and Path(args[2]).name == os.environ.ge
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(log.read_text(), "")
+
+        ref = f"refs/tags/{self.tag}"
+        for target in [None, moved]:
+            with self.subTest(remote_target=target):
+                if target is None:
+                    release.git(remote, "update-ref", "-d", ref)
+                else:
+                    release.git(remote, "update-ref", ref, target)
+                log.write_text("")
+                result = subprocess.run(command, cwd=release.ROOT, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("release tag", result.stderr)
+                self.assertNotIn('"create"', log.read_text())
+        release.git(remote, "update-ref", ref, self.commit)
+        log.write_text("")
+        result = subprocess.run(
+            command, cwd=release.ROOT, env=env | {"GH_TEST_MOVE_TAG": "1"},
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match source commit", result.stderr)
+        self.assertIn('"create"', log.read_text())
+        self.assertNotIn('"edit"', log.read_text())
+        release.git(remote, "update-ref", ref, self.commit)
+
         for digest in [self.commit, "b" * 40]:
             with self.subTest(digest=digest):
+                if digest != self.commit:
+                    release.git(
+                        remote, "-c", "user.name=Release test", "-c", "user.email=release@example.invalid",
+                        "-c", "tag.gpgSign=false", "tag", "-fa", self.tag, self.commit, "-m", "annotated release",
+                    )
                 log.write_text("")
                 subprocess.run(
                     command,

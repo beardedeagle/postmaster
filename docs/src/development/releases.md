@@ -27,6 +27,8 @@ before making the release public.
 
 Create a `release` GitHub environment that allows only the `main` branch.
 Keep `main` protected so release tooling changes pass the repository's checks.
+Protect version tags against updates and deletion so the release stays bound to
+the same source commit throughout publication.
 Version tags request a release; they do not run the publishing workflow.
 GitHub signs attestations using the workflow's OpenID Connect
 identity. No release signing secret or public-key configuration is required.
@@ -52,8 +54,10 @@ validation.
 Build jobs keep the workflow's `main` checkout as the trusted release tooling
 and check out the validated tag separately under `source/`. Setup actions,
 release helpers, and recipes run from `main`; the tagged checkout supplies the
-Rust source, manifest, lockfile, tests, and license. The publisher rechecks the
-tag and complete archive inventory before attesting and publishing. Consumer
+Rust source, manifest, lockfile, tests, and license. The publisher checks the
+complete archive inventory before attesting. It reads the live tag from GitHub
+before creating a draft and again before making it public. Both checks require
+the tag to resolve to the validated source commit. Consumer
 verification accepts only `release.yml@refs/heads/main`. A workflow run from
 a version tag cannot authorize publication.
 
