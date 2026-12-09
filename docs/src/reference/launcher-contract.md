@@ -290,10 +290,10 @@ decryption happens in that mode; see below.
 ## Precedence contract
 
 The launcher resolves `env_files` first, followed by `bundle_files`.
-Both adapters follow this contract:
 
-- **Within one file, the last assignment wins** — ordinary dotenv
-  semantics. `A=1` followed later in the same file by `A=2` yields `2`.
+- **Within one dotenv file, the last assignment wins.** `A=1` followed
+  later in the same file by `A=2` yields `2`. Bundle files reject duplicate
+  entry names.
 - **Across files, the first file that defines a key wins**, in the order
   the lists specify — *unless* `overload` is `true`, in which case
   the **last** file defining the key wins. Note: which file wins does not
@@ -469,7 +469,8 @@ process using the same account.
   input, and credential fetch payloads are capped at 16 MiB; oversized input
   fails. Dotenv
   sources have the separate byte, assignment, and expansion limits described
-  above. Config, bundle, and key reads reject nonregular files without blocking
+  above. Key files use the same assignment and expansion limits per file.
+  Config, bundle, and key reads reject nonregular files without blocking
   on FIFOs. Public config aliases are supported; bundle and key final symlinks
   remain refused.
 - **Missing systemd credentials.** An unset, empty, or relative
@@ -502,8 +503,9 @@ process using the same account.
   `/sbin/mount` and requires the configured mount point to appear as an
   `hfs` filesystem, then runs `hdiutil info` and requires the device's
   `image-path` to start with `ram://` (confirming RAM backing, not a
-  file-backed image). The helpers share a two-second deadline and each
-  may return up to 1 MiB of output. It opens `secrets_dir` without following a
+  file-backed image). The signature checks and both probes share a two-second
+  deadline. Each command may return up to 1 MiB of output. It opens
+  `secrets_dir` without following a
   final-component symlink and checks the pinned inode's ownership and
   backing device. The directory must be lexically beneath the mount point
   and use the verified RAM device, so an intermediate symlink cannot

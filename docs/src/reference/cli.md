@@ -43,10 +43,9 @@ $ postmaster --config <file.json> [--bind] [--allow-nonroot]
 | `--bind` | Bind listener sockets even if not socket-activated (macOS) |
 | `--allow-nonroot` | Allow non-root connections (dev escape hatch; never overrides a configured `peer_user` ACL) |
 
-On Linux, postmaster is socket-activated: the `postmaster-credd.socket`
-unit owns the sockets and the daemon inherits them via
-`sd_listen_fds`. On macOS, `--bind` causes postmaster to create its own
-listener sockets.
+On Linux, the `postmaster-credd.socket` unit opens the listener sockets and
+passes them to postmaster at startup. On macOS, `--bind` causes postmaster
+to create its own listener sockets.
 
 ### Daemon configuration
 
@@ -62,7 +61,8 @@ to plaintext assignments too.
 Keep this configuration under trusted ownership. Compute hashes from the
 trusted artifact before deployment, rather than from the writable runtime
 copy. On Linux, use `sha256sum <file>`; on macOS, use `shasum -a 256 <file>`.
-Line endings, whitespace, and metadata count toward the hash. Multiple hashes
+The hash includes line endings, whitespace, and dotenv metadata assignments.
+Multiple hashes
 allow old and new files during staged rotation; remove the old hash when that
 window ends. The dotenvx ciphertext format and private-key rotation candidates
 stay the same.
@@ -181,10 +181,11 @@ Forced key-file replacement verifies ownership, regular-file type, and single
 link count before changing permissions. It pins the parent, checks that the
 original inode still occupies the name after input, and publishes a fresh
 0600 inode. Setup checks the process file-size limit before writing and
-cleans up verified abandoned staging for the effective user in the key file's
-parent directory. All key files in that directory share the publication lock
-for that user, including aliases for the same filename. Existing read handles
-keep the old contents. A declined replacement keeps the existing contents;
+records private staging in the setup keys directory. A later setup can
+reclaim verified staging using those records. Keep the same keys directory for
+recovery after an interrupted setup. Replacement locks the existing inode, so
+different spellings of the same file share the lock. Existing read handles keep
+the old contents. A declined replacement keeps the existing contents;
 unattended replacement fails without prompting.
 
 ## cleanup

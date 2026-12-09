@@ -16,7 +16,9 @@ Postmaster.
 
 ## Step 1: Author secrets
 
-Create a `.env` file and encrypt it:
+Create a `.env` file and encrypt it with the example values below. Use values
+you can disclose in these commands because shell history and process arguments
+can expose them.
 
 ```console
 $ mkdir -p secrets

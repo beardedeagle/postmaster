@@ -30,12 +30,11 @@ Every `unsafe` block requires:
 | `server/process.rs` (`harden_process`) | macOS, release only | `PT_DENY_ATTACH` anti-debug hardening | [macos-libc-boundary](./macos-libc-boundary.md) |
 | `secret_files/acl.rs` | macOS | Inspect directory and key-file ACL grants; clear new private-file ACLs | [macos-libc-boundary](./macos-libc-boundary.md#extended-acls) |
 | `test_util/pty.rs` | all, test-only | Create and own pseudo-terminal descriptors for input restoration tests | [signal-deferral](./signal-deferral.md#tests) |
-| `server/activation.rs` (socket activation) | Linux | Raw `getsockopt` validation before `UnixListener::from_raw_fd` on inherited listeners | [systemd-fd-ownership](./systemd-fd-ownership.md) |
+| `main.rs`, `server/activation.rs` (socket activation) | Linux | Adopt close-on-exec descriptors in the CLI and duplicate borrowed descriptors for library calls | [systemd-fd-ownership](./systemd-fd-ownership.md) |
 | `watchdog/wire.rs` | macOS, Linux | Read and validate Unix socket peer credentials | [monitor](./monitor.md#independent-watchdog) |
 | `watchdog/platform.rs` | macOS, Linux | Adopt peer pidfds on Linux and verify process, boot, and storage identities on macOS | [monitor](./monitor.md#independent-watchdog) |
 | `watchdog/systemd.rs` | Linux | Validate and adopt activation descriptors with close-on-exec | [monitor](./monitor.md#independent-watchdog) |
 | `watchdog/platform.rs` (tests) | macOS, Linux, test-only | Observe an actual child incarnation and its exit | [monitor](./monitor.md#independent-watchdog) |
-| `keys/source.rs`, `keys/env.rs`, `keys/provisioning/mod.rs` (test modules) | all, test-only | `set_var`/`remove_var` (unsafe on edition 2024) | [test-env-mutation](./test-env-mutation.md) |
 
 Note what is NOT in the inventory: `mlockall`, `setrlimit(Core, 0)`, and
 `set_dumpable(NotDumpable)` hardening all use **safe** rustix wrappers.
