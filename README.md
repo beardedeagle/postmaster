@@ -105,8 +105,8 @@ Postmaster reads private keys from four local sources:
   root-owned credential can grant read-only access to the service UID through
   a POSIX ACL. Other users and groups must have no effective access.
 - **Files** — a `.env.keys`-format file on local disk outside the Nix
-  store. The service user must own the file, and the file must have owner-only
-  permissions and trusted parent directories.
+  store. The service user must own the file. It must have a single link,
+  owner-only permissions, and trusted parent directories.
 - **macOS Keychain** — key material stored as generic-password items,
   read natively by postmaster via the Security.framework API
 - **Environment** — `DOTENV_PRIVATE_KEY*` variables in the process
@@ -171,9 +171,13 @@ $ nix build
 $ nix flake check
 ```
 
-The flake exports packages and an overlay. Service-manager bindings live in
-deployment integrations; they must render `exec.json` and configure storage,
-permissions, cleanup, and hardening.
+The flake uses Nixpkgs 26.11 on Linux and Apple Silicon and Nixpkgs 26.05
+on Intel macOS. Upstream support for 26.05 ends December 31, 2026.
+
+The flake exports packages and an overlay. Provide `rust-overlay` before
+applying Postmaster's overlay to a separate nixpkgs import. Service-manager
+bindings live in deployment integrations. They render `exec.json` and configure
+storage, permissions, cleanup, and hardening.
 
 ## License
 

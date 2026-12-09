@@ -43,15 +43,15 @@ $ postmaster --config <file.json> [--bind] [--allow-nonroot]
 | `--bind` | Bind listener sockets even if not socket-activated (macOS) |
 | `--allow-nonroot` | Allow non-root connections (dev escape hatch; never overrides a configured `peer_user` ACL) |
 
-On Linux, postmaster is socket-activated: the `postmaster-credd.socket`
-unit owns the sockets and the daemon inherits them via
-`sd_listen_fds`. On macOS, `--bind` causes postmaster to create its own
-listener sockets.
+On Linux, the `postmaster-credd.socket` unit opens the listener sockets and
+passes them to postmaster at startup. On macOS, `--bind` causes postmaster
+to create its own listener sockets.
 
 ### Daemon configuration
 
 Each socket maps to an entry with `env_file`, `key`, `env_file_sha256`, and
-optional `peer_user` and `protocol`. `env_file_sha256` is a list of SHA-256
+optional `peer_user` and `protocol`. A relative `env_file` resolves from
+the daemon's working directory. `env_file_sha256` is a list of SHA-256
 hashes, encoded as 64 hex digits, for the exact dotenv file bytes authorized
 for that entry.
 Postmaster checks the hash before parsing, interpolation, or decryption, both
@@ -61,7 +61,8 @@ to plaintext assignments too.
 Keep this configuration under trusted ownership. Compute hashes from the
 trusted artifact before deployment, rather than from the writable runtime
 copy. On Linux, use `sha256sum <file>`; on macOS, use `shasum -a 256 <file>`.
-Line endings, whitespace, and metadata count toward the hash. Multiple hashes
+The hash includes line endings, whitespace, and dotenv metadata assignments.
+Multiple hashes
 allow old and new files during staged rotation; remove the old hash when that
 window ends. The dotenvx ciphertext format and private-key rotation candidates
 stay the same.
@@ -71,11 +72,28 @@ parent directories. One peer's parent cannot contain another peer's socket
 parent. Postmaster resolves aliases and checks these ownership domains before
 changing directories or binding sockets. Sockets for the same user can share
 a parent; root-only entries and `peer_user` resolving to uid 0 share a domain.
-The directory walk pins each component before creation, ownership changes,
-unlinking, and binding. It checks ancestor ownership, writable modes, and macOS
-ACL grants. Trusted intermediate aliases remain supported; a symlink as the
-final socket parent is refused. Each configured path must bind a distinct
-socket entry. Binding fails if two paths resolve to the same entry.
+In `--bind` mode, each configured socket path must end in a filename and fit
+the platform's Unix socket address limit (107 bytes on Linux, 103 on macOS).
+Postmaster plans all socket paths before creating directories or replacing
+entries. The directory walk checks ancestor ownership, writable modes, and
+macOS ACL grants. It follows trusted intermediate aliases and refuses a
+symlink as the final socket parent. New daemon-owned directories on a peer's
+path grant search access only. Existing daemon-owned ancestors keep their
+group and ACL access. A parent assigned to an unprivileged peer grants owner
+search access, and the daemon checks the connection's peer UID before serving.
+
+Privileged startup verifies that each directory still occupies its name
+after taking custody. Postmaster publishes sockets from private staging
+without overwriting existing entries. It saves the previous socket entries
+until the listeners and serving workers are ready and the directory handoffs
+have succeeded. A failure before then rolls back the sockets and directory
+changes and logs any entry that cannot be restored safely.
+
+Backup cleanup leaves live directory permissions in place. If Postmaster
+cannot move staging to a protected directory on the same filesystem, it
+logs the private staging directory it leaves behind. In a shared sticky
+directory, Postmaster replaces sockets owned by its effective user or root.
+It refuses non-socket entries and duplicate endpoints.
 
 `protocol` selects `raw` or `framed` for that socket. It defaults to `raw`,
 which sends only credential bytes for systemd's `LoadCredential=` socket
@@ -156,13 +174,19 @@ trimmed line. Failed or interrupted terminal reads discard unread input before
 restoration. Successful reads retain queued values. Redirected input keeps the
 same format and queued values. Setup reads directly into zeroizing buffers
 without retaining secret input in a global stdin buffer. Secret input and key
-files are capped at 16 MiB.
+files are capped at 16 MiB. Setup rejects empty or whitespace-only key-file
+input before creating or replacing a file.
 
 Forced key-file replacement verifies ownership, regular-file type, and single
 link count before changing permissions. It pins the parent, checks that the
 original inode still occupies the name after input, and publishes a fresh
-0600 inode. Existing read handles keep the old contents. A declined replacement
-keeps the existing contents; unattended replacement fails without prompting.
+0600 inode. Setup checks the process file-size limit before writing and
+records private staging in the setup keys directory. A later setup can
+reclaim verified staging using those records. Keep the same keys directory for
+recovery after an interrupted setup. Replacement locks the existing inode, so
+different spellings of the same file share the lock. Existing read handles keep
+the old contents. A declined replacement keeps the existing contents;
+unattended replacement fails without prompting.
 
 ## cleanup
 

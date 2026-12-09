@@ -15,10 +15,29 @@ if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
   echo "Release already exists; refusing to replace its assets" >&2
   exit 1
 fi
+
+verify_remote_tag() {
+  local ref="refs/tags/$tag" refs resolved
+  if ! refs=$(git ls-remote --exit-code -- "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}"); then
+    echo "Cannot resolve release tag $tag on the remote" >&2
+    return 1
+  fi
+  resolved=$(awk -v ref="$ref" '
+    $2 == ref { tag = $1 }
+    $2 == ref "^{}" { peeled = $1 }
+    END { print peeled ? peeled : tag }
+  ' <<< "$refs")
+  if [[ -z "$resolved" || "$resolved" != "$commit" ]]; then
+    echo "Remote release tag $tag does not match source commit $commit" >&2
+    return 1
+  fi
+}
+
 release_flags=()
 if [[ "$tag" == *-* ]]; then
   release_flags+=(--prerelease)
 fi
+verify_remote_tag
 gh release create "$tag" "$directory"/* \
   --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
   --title "$tag" --generate-notes "${release_flags[@]}"
@@ -33,4 +52,5 @@ for artifact in "$download_dir"/*; do
     --source-digest "$GITHUB_SHA" --source-ref refs/heads/main \
     --deny-self-hosted-runners
 done
+verify_remote_tag
 gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

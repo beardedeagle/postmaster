@@ -26,6 +26,7 @@ OPTIONS:\n  \
 --verify-keys    (exec) Preflight key freshness check before exec\n  \
 --recheck        (setup) Check key source access and custody only\n  \
 --unattended     (setup) Non-interactive mode for automation (fail closed)\n  \
+--non-interactive  (setup) Alias for --unattended\n  \
 --force          (setup) Prompt to replace key files or re-seed Keychain items\n  \
 --keys-dir <p>   (setup) Override default keys directory path\n  \
 --version, -V    Print version and exit\n  \
@@ -40,9 +41,9 @@ files, or credential pointers, and replaces the launcher with the command.\n\n\
 OPTIONS:\n  \
 --config <path>  Exec config JSON (required)\n  \
 --check          Validate config shape only, no decryption, no exec\n  \
---verify-keys    Preflight: fail unless EVERY value in every env file decrypts;\n                  \
-under `strict:false` any skipped/undecryptable value also aborts\n                  \
-the launch (fail-closed); cannot be combined with --check\n  \
+--verify-keys    Abort if a selected dotenv value fails to decrypt, even\n                  \
+under `strict:false`. Uses normal dotenv precedence.\n                  \
+Cannot be combined with --check.\n  \
 -- <command>     Everything after `--` is the child argv (required unless --check)\n\n\
 The config selects mode (env/files/credentials) and its required fields.\n\
 Env and files modes need key sources and artifact paths. Credentials mode\n\
@@ -60,6 +61,7 @@ The socket path may be relative or absolute. Available on Linux and macOS.\n\n\
 OPTIONS:\n  \
 --protocol raw|framed  Match the listener's configured protocol (default: raw)\n  \
 --server-uid <uid>    Require this numeric peer UID before reading bytes\n\n\
+Use -- before a socket path that starts with --.\n\n\
 Raw mode preserves systemd's bytes-to-EOF contract. Framed mode requires\n\
 --server-uid and rejects incomplete or trailing data before writing stdout.\n\
 For socket activation, the peer UID can identify the socket's creator or\n\

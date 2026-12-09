@@ -4,15 +4,14 @@
 //! owned by the service user. The final component cannot be a symlink.
 //!
 //! The launcher uses this check when `verify_ramdisk` is configured on macOS.
-//! The watchdog bounds helper execution so it can resume reconciliation.
+//! Both callers bound helper execution time and collected output.
 //! Linux integrations provide and secure their own RAM-backed storage.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::process::Command;
-
 #[cfg(target_os = "macos")]
 pub(crate) use watchdog_probe::WatchdogProbe;
 
@@ -97,8 +96,23 @@ fn path_beneath(dir: &Path, mount_point: &Path) -> bool {
 ///
 /// This verification-only API does not retain the directory handle. The
 /// launcher uses `open_verified_ramdisk_dir` to keep the verified inode pinned.
+///
+/// # Errors
+///
+/// Fails if the system helpers cannot establish RAM backing within their
+/// time and output limits, or the directory fails custody checks.
 pub fn verify_ramdisk(mount_point: &Path, secrets_dir: &Path) -> Result<(), String> {
     open_verified_ramdisk_dir(mount_point, secrets_dir).map(drop)
+}
+
+/// Verify a system helper's code signature with bounded execution and output.
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_macos_signature(path: &Path) -> Result<(), String> {
+    watchdog_probe::foreground(|probe| {
+        watchdog_probe::verify_signature(path, |program, args| {
+            probe.capture(program, args, watchdog_probe::deadline())
+        })
+    })
 }
 
 /// Verify the RAM backing and return the pinned directory for plaintext I/O.
@@ -110,28 +124,23 @@ pub(crate) fn open_verified_ramdisk_dir(
     mount_point: &Path,
     secrets_dir: &Path,
 ) -> Result<OwnedFd, String> {
-    open_verified_with(mount_point, secrets_dir, |program, args| {
-        let output = Command::new(program)
-            .args(args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(format!("exited with {}", output.status));
-        }
-        Ok(output.stdout)
-    })
+    watchdog_probe::foreground(|probe| probe.open(mount_point, secrets_dir))
 }
 
 fn open_verified_with(
     mount_point: &Path,
     secrets_dir: &Path,
-    mut output: impl FnMut(&str, &[&str]) -> Result<Vec<u8>, String>,
+    mut output: impl FnMut(&str, &[&OsStr]) -> Result<Vec<u8>, String>,
 ) -> Result<OwnedFd, String> {
-    // Trust boundary: a compromised /sbin/mount or hdiutil could report persistent disk
-    // as the RAM-backed postmaster ramdisk and let plaintext land on persistent
-    // storage. Verify both helpers before invoking.
-    crate::keys::verify_external_binary(Path::new("/sbin/mount"))?;
-    crate::keys::verify_external_binary(Path::new("/usr/bin/hdiutil"))?;
+    // Signature checks share the deadline because their result authorizes plaintext I/O.
+    #[cfg(target_os = "macos")]
+    for path in ["/sbin/mount", "/usr/bin/hdiutil"] {
+        watchdog_probe::verify_signature(Path::new(path), &mut output)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    for path in ["/sbin/mount", "/usr/bin/hdiutil"] {
+        crate::keys::verify_external_binary(Path::new(path))?;
+    }
     let out = output("/sbin/mount", &[]).map_err(|e| format!("/sbin/mount: {e}"))?;
     let text = String::from_utf8_lossy(&out);
     if !mount_lists_hfs(&text, mount_point) {
@@ -149,8 +158,8 @@ fn open_verified_with(
             mount_point.display()
         )
     })?;
-    let hdiutil_out =
-        output("/usr/bin/hdiutil", &["info"]).map_err(|e| format!("hdiutil info: {e}"))?;
+    let hdiutil_out = output("/usr/bin/hdiutil", &[OsStr::new("info")])
+        .map_err(|e| format!("hdiutil info: {e}"))?;
     let hdiutil_text = String::from_utf8_lossy(&hdiutil_out);
     if !device_is_ram_backed(&device, &hdiutil_text) {
         return Err(format!(
@@ -210,8 +219,8 @@ fn open_verified_dir(
     Ok(dir.into())
 }
 
-#[cfg(target_os = "macos")]
 mod watchdog_probe {
+    use std::ffi::OsStr;
     use std::io::{ErrorKind, Read as _};
     use std::os::fd::OwnedFd;
     use std::path::Path;
@@ -226,6 +235,46 @@ mod watchdog_probe {
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
     const PROBE_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+    pub(super) fn deadline() -> Instant {
+        Instant::now() + PROBE_TIMEOUT
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn verify_signature(
+        path: &Path,
+        output: impl FnOnce(&str, &[&OsStr]) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        output(
+            "/usr/bin/codesign",
+            &[OsStr::new("-v"), OsStr::new("--"), path.as_os_str()],
+        )
+        .map(drop)
+        .map_err(|e| {
+            format!(
+                "{}: code signature verification failed: {e}",
+                path.display()
+            )
+        })
+    }
+
+    pub(super) fn foreground<T>(
+        verify: impl FnOnce(&mut WatchdogProbe) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut probe = WatchdogProbe::default();
+        let result = verify(&mut probe);
+        if let (Err(error), Some(mut child)) = (&result, probe.pending.take()) {
+            // A killed helper may still be exiting when the foreground deadline expires.
+            if let Err(e) = std::thread::Builder::new().spawn(move || {
+                if let Err(e) = child.wait() {
+                    crate::server::log(&format!("reap RAM disk helper: {e}"));
+                }
+            }) {
+                return Err(format!("{error}; start RAM disk helper reaper: {e}"));
+            }
+        }
+        result
+    }
 
     /// Verify RAM storage with bounded helper output and execution time.
     #[derive(Debug, Default)]
@@ -244,7 +293,7 @@ mod watchdog_probe {
             mount_point: &Path,
             secrets_dir: &Path,
         ) -> Result<OwnedFd, String> {
-            let deadline = Instant::now() + PROBE_TIMEOUT;
+            let deadline = deadline();
             open_verified_with(mount_point, secrets_dir, |program, args| {
                 self.capture(program, args, deadline)
             })
@@ -267,10 +316,10 @@ mod watchdog_probe {
             Ok(true)
         }
 
-        fn capture(
+        pub(super) fn capture(
             &mut self,
             program: &str,
-            args: &[&str],
+            args: &[&OsStr],
             deadline: Instant,
         ) -> Result<Vec<u8>, String> {
             if !self.reap()? {
@@ -347,7 +396,7 @@ mod watchdog_probe {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     #[allow(clippy::unwrap_used, clippy::panic)]
     mod tests {
         use super::*;
@@ -366,7 +415,11 @@ mod watchdog_probe {
             let capture = |probe: &mut WatchdogProbe, length: usize| {
                 probe.capture(
                     "/usr/bin/head",
-                    &["-c", &length.to_string(), "/dev/zero"],
+                    &[
+                        OsStr::new("-c"),
+                        OsStr::new(&length.to_string()),
+                        OsStr::new("/dev/zero"),
+                    ],
                     Instant::now() + PROBE_TIMEOUT,
                 )
             };
@@ -386,13 +439,36 @@ mod watchdog_probe {
                 let error = probe
                     .capture(
                         "/bin/sh",
-                        &["-c", command],
+                        &[OsStr::new("-c"), OsStr::new(command)],
                         Instant::now() + Duration::from_millis(150),
                     )
                     .unwrap_err();
                 assert!(error.contains("helper timed out"), "{error}");
                 reap_stopped_helper(&mut probe);
             }
+        }
+
+        #[test]
+        fn foreground_probe_returns_before_a_stalled_helper_exits() {
+            let mut child = Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            // Keep the child waiting even when Child::wait closes its own stdin.
+            let input = child.stdin.take().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let foreground_thread = std::thread::spawn(move || {
+                let result = foreground::<()>(|probe| {
+                    probe.pending = Some(child);
+                    Err("helper timed out".into())
+                });
+                send.send(result).unwrap();
+            });
+            let result = receive.recv_timeout(PROBE_TIMEOUT);
+            drop(input);
+            foreground_thread.join().unwrap();
+            assert_eq!(result.unwrap().unwrap_err(), "helper timed out");
         }
     }
 }

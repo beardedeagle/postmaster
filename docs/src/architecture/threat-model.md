@@ -215,10 +215,14 @@ where secret material is read or written:
   mask immediately afterward, including on bind failure. Binding runs
   before serving threads start. Distinct consumer ownership domains cannot
   share a parent or sit beneath a parent controlled by another consumer.
-  Alias and dot-segment checks run before any directory or socket mutation.
-  The bind path pins the traversed directories and performs creation, ownership
-  changes, and unlinking relative to those descriptors. Trusted intermediate
-  aliases remain usable; a final-parent symlink is refused.
+  A single directory walk plans alias and dot-segment resolution and verifies
+  it when opening or creating pinned directories. Startup validates the
+  resulting ownership domains before binding. Daemon-owned ancestors
+  gain search access for peers only if Postmaster created them. The kernel
+  applies directory permissions and ACLs when a client connects. Postmaster
+  stages sockets privately and retains prior entries until serving workers
+  are ready and directory handoffs succeed. Rollback verifies entry identity
+  before removing a published socket or directory.
 
 ### Local credential transport
 
@@ -361,10 +365,9 @@ validation as an explicit opt-in policy, not a silent default.
 Swap and core dumps are the two ways plaintext can leak from memory to
 persistent disk.
 
-**Core dumps** are disabled at both the process level
-(`PR_SET_DUMPABLE=0` on Linux, `RLIMIT_CORE=0` on macOS) and the unit
-level when the integration sets `LimitCORE=0` and `CoredumpFilter=0`. For
-host-wide coverage, set
+**Core dumps.** Postmaster attempts to set `PR_SET_DUMPABLE=0` on Linux or
+`RLIMIT_CORE=0` on macOS and logs failures. Configure `LimitCORE=0` and
+`CoredumpFilter=0` in the unit. For host-wide coverage, set
 `systemd.coredump.extraConfig = "Storage=none"`.
 
 **Swap** is addressed on two layers:
@@ -429,9 +432,9 @@ deployment. Postmaster does not lock all memory on macOS; it relies on
 encrypted swap. Linux deployments can use encrypted swap for protection at
 rest or zram to keep swap pages in RAM.
 
-**Core dumps:** Disabled at the process level (`PR_SET_DUMPABLE=0` on
-Linux, `RLIMIT_CORE=0` on macOS) and at the unit level
-when configured by the integration (`LimitCORE=0`, `CoredumpFilter=0`). Host-wide
+**Core dumps:** Protection depends on successful process hardening
+(`PR_SET_DUMPABLE=0` on Linux, `RLIMIT_CORE=0` on macOS) and the unit
+configuration (`LimitCORE=0`, `CoredumpFilter=0`). Host-wide
 `systemd.coredump.extraConfig = "Storage=none"` disables storage for all
 units handled by systemd-coredump.
 

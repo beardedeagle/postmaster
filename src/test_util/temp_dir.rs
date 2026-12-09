@@ -14,11 +14,16 @@ pub struct TestDir {
 impl TestDir {
     /// Create a fresh owner-only workspace, or fail before any fixture writes.
     pub fn new(tag: &str) -> Self {
+        Self::new_in(tag, &std::env::temp_dir())
+    }
+
+    /// Create a fresh owner-only workspace under a fixed parent directory.
+    pub fn new_in(tag: &str, parent: &Path) -> Self {
         // Short names leave room for Unix socket paths on Darwin.
         let guard = tempfile::Builder::new()
             .prefix("pm-")
             .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in(parent)
             .unwrap_or_else(|e| panic!("test directory ({tag}): {e}"));
         let path = std::fs::canonicalize(guard.path()).unwrap();
         Self {

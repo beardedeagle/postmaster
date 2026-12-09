@@ -4,7 +4,8 @@
 //! dotenv inputs follow `dotenvy` parsing rules, including variable substitution.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::mem::ManuallyDrop;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
@@ -253,26 +254,6 @@ fn verify_key_freshness(failed: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Enforce the global identifier constraint on `credential_keys` up front.
-/// These raw JSON strings are later used as filenames (`dir.join(k)`) and as
-/// env-var name fragments (`{k}_FILE`); unlike env/files mode they don't pass
-/// through `resolve_all`'s `is_ident` check, so without this a key like
-/// `"../evil"` or an absolute path could escape the ramdisk-verified
-/// `secrets_dir` (path traversal) or inject an arbitrary env var name.
-/// Fail closed: validate ALL entries before any file is written or any
-/// socket is fetched, so a bad key later in the list can't leave a partial
-/// plaintext write behind.
-fn validate_credential_keys(keys: &[String]) -> Result<(), String> {
-    for k in keys {
-        if !crate::keys::is_ident(k) {
-            return Err(format!(
-                "credential key {k:?}: not a valid identifier (refusing to use as filename/env name)"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Decrypt all configured inputs. Returns the resolved (name, plaintext)
 /// pairs plus the `(name, error)` list of encrypted env values skipped
 /// under `strict: false` (consumed by `verify_key_freshness`).
@@ -505,12 +486,6 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
     let program = argv.first().ok_or("exec: empty argv")?;
     // Both the publication window and the fork inherit the blocked stop signals.
     let sig_guard = TerminationGuard::block();
-    if cfg.mode == ExecMode::Credentials {
-        if cfg.credential_keys.is_empty() {
-            return Err("credentials mode requires credential_keys".into());
-        }
-        validate_credential_keys(&cfg.credential_keys)?;
-    }
     let file_projection = cfg.mode == ExecMode::Files
         || (cfg.mode == ExecMode::Credentials && !cfg.sockets.is_empty());
     let projection = if file_projection {
@@ -579,6 +554,17 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
         return Err(error);
     }
 
+    let monitor_names: Result<Vec<_>, _> = written
+        .iter()
+        .map(|name| CString::new(name.as_bytes()))
+        .collect();
+    let monitor_names = monitor_names.map_err(|error| {
+        if let Some(projection) = &projection {
+            projection.abort_launch(&written);
+        }
+        format!("exec: invalid monitor filename: {error}")
+    })?;
+
     // Zeroization is complete at this point (the key ring dropped inside
     // decrypt(); `resolved` dropped at the end of each arm above): fork
     // the sibling monitor BEFORE exec. The fork-child keeps the guard's
@@ -590,17 +576,10 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
     // there). The pid is captured pre-fork: post-fork the parent IS the
     // service-to-be, so the monitor needs no racy getppid.
     let service_pid = rustix::process::getpid();
-    // SAFETY: fork(2) in a single-threaded process (the exec path spawns
-    // no threads; the daemon's worker threads exist only in serve mode).
-    // The fork-child first SCRUBS the inherited `extra` env pairs in
-    // place (monitor::wipe_pair: zeroize, then drop — destructors and
-    // free() in the child), then executes only monitor::run's
-    // async-signal-safe syscall set (no allocation, no stdio locks, no
-    // destructors — documented in monitor.rs) and exits via
-    // _exit/exit_group. The scrub's free()s are sound here because the
-    // production fork parent is single-threaded at fork, so no malloc
-    // lock can be held by another thread; under `cargo test`
-    // (multithreaded) test children fork with no `extra` to scrub.
+    // SAFETY: the child wipes inherited env buffers in place and retains
+    // their memory until exit. Supervision uses the native operations
+    // documented in monitor.rs, without allocation, stdio locks, or unwind.
+    // File names are NUL-terminated before fork for descriptor-relative I/O.
     // rustix deliberately has no fork wrapper.
     match unsafe { libc::fork() } {
         -1 => {
@@ -619,20 +598,19 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
             // deliberately NOT dropped here: monitor::run diverges
             // (`-> !`) and the _exit path runs no destructors, so the
             // termination mask stays blocked for the monitor's life
-            // (run() re-asserts the block regardless). The inherited
-            // `extra` env pairs are SCRUBBED first — they hold plaintext
-            // values in env mode (and files-mode passthrough), and
-            // free() alone would leave the bytes in the monitor's
-            // mapped pages for its whole life (threat model: monitor
-            // inherited heap).
-            for (k, v) in extra {
-                drop(monitor::wipe_pair(k, v));
+            // (run() re-asserts the block regardless).
+            for (key, value) in &mut extra {
+                // Keep the wiped buffers until the child exits without freeing.
+                let _ = ManuallyDrop::new(monitor::wipe_pair(
+                    std::mem::take(key),
+                    std::mem::take(value),
+                ));
             }
             let dir_fd = projection.as_ref().map(|projection| &projection.fd);
             let managed = projection
                 .as_ref()
                 .and_then(|projection| projection.managed.as_ref());
-            monitor::run(service_pid, dir_fd, written, managed);
+            monitor::run(service_pid, dir_fd, &monitor_names, managed);
         }
         child => {
             if let Some(projection) = &projection
@@ -681,22 +659,6 @@ pub fn exec(config_path: &Path, argv: &[OsString], verify_keys: bool) -> Result<
 mod tests {
     use super::*;
     use std::fs;
-
-    #[test]
-    fn validate_credential_keys_accepts_identifiers() {
-        assert!(validate_credential_keys(&["DB_URL".to_string()]).is_ok());
-    }
-
-    #[test]
-    fn validate_credential_keys_rejects_path_traversal_and_bad_identifiers() {
-        for bad in ["../evil", "a/b", "", "A B"] {
-            let err = validate_credential_keys(&[bad.to_string()]).unwrap_err();
-            assert!(
-                err.contains("identifier"),
-                "key {bad:?}: expected error mentioning 'identifier', got {err:?}"
-            );
-        }
-    }
 
     #[test]
     fn exec_rejects_empty_argv_instead_of_panicking() {

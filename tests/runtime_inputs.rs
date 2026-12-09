@@ -6,30 +6,44 @@ mod common;
 
 use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn bounded_output(mut command: Command) -> Output {
-    let mut child = command
+use common::bounded_output;
+
+#[test]
+fn command_capture_drains_both_pipes() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf '%096000d' 0; printf '%096000d' 1 >&2"]);
+    let output = bounded_output(command);
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 96_000);
+    assert_eq!(output.stderr.len(), 96_000);
+}
+
+#[test]
+fn command_capture_times_out_with_a_pipe_held_open_after_child_exit() {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec 3<&0; read -r stop <&3 &"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Keep the reader alive until the test drops the input pipe.
+    let _input = child.stdin.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if child.try_wait().unwrap().is_some() {
-            return child.wait_with_output().unwrap();
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
         }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
-            panic!(
-                "command blocked: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(Instant::now() < deadline, "shell did not exit");
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let error = common::capture_output(&mut child, Instant::now() + Duration::from_millis(150))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -44,6 +58,105 @@ fn help_help_prints_top_level_help() {
     );
     assert_eq!(output.stdout, postmaster::config::HELP_TOP.as_bytes());
     assert!(output.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--non-interactive"));
+}
+
+#[test]
+fn help_usage_errors_describe_the_supported_invocations() {
+    let postmaster = env!("CARGO_BIN_EXE_postmaster");
+    for (args, expected) in [
+        (&[][..], "error: no subcommand or --config provided"),
+        (&["help", "bogus"], "exec, fetch, setup, cleanup, watchdog"),
+    ] {
+        let mut command = Command::new(postmaster);
+        command.args(args);
+        let output = bounded_output(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args:?}"
+        );
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("postmaster: postmaster"), "{stderr}");
+    }
+}
+
+#[test]
+fn ordinary_key_sources_refuse_hard_links() {
+    let dir = common::tmpdir("hard-linked-key");
+    let keys = common::write_keys_file(&dir, "", &[common::TEST_SK_HEX]);
+    let env = common::write_env_file(&dir, ".env", &["LABEL=fixture".into()]);
+    let config = dir.join("exec.json");
+    fs::write(
+        &config,
+        serde_json::json!({"mode":"env", "keys":[{"file":keys}], "env_files":[env]}).to_string(),
+    )
+    .unwrap();
+    fs::hard_link(&keys, dir.join("link")).unwrap();
+    let postmaster = env!("CARGO_BIN_EXE_postmaster");
+    for (subcommand, options) in [
+        ("setup", &["--recheck"][..]),
+        ("exec", &["--", postmaster, "help"][..]),
+    ] {
+        let mut command = Command::new(postmaster);
+        command
+            .args([subcommand, "--config"])
+            .arg(&config)
+            .args(options);
+        let output = bounded_output(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("hard-linked keys file"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn setup_publishes_complete_key_input_and_preserves_files_after_blank_input() {
+    let dir = common::tmpdir("blank-key-input");
+    let keys = dir.join(".env.keys");
+    let env = common::write_env_file(&dir, ".env", &["LABEL=fixture".into()]);
+    let config = dir.join("exec.json");
+    fs::write(
+        &config,
+        serde_json::json!({"mode":"env", "keys":[{"file":keys}], "env_files":[env]}).to_string(),
+    )
+    .unwrap();
+    let contents = format!("DOTENV_PRIVATE_KEY={}\n", common::TEST_SK_HEX);
+    let create = format!("y\n{contents}");
+    for (input, force, succeeds) in [
+        ("y\n", false, false),
+        (create.as_str(), false, true),
+        ("y\n \n", true, false),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_postmaster"));
+        command
+            .args(["setup", "--config"])
+            .arg(&config)
+            .arg("--keys-dir")
+            .arg(dir.join("managed"));
+        if force {
+            command.arg("--force");
+        }
+        let input_path = dir.join("input");
+        fs::write(&input_path, input).unwrap();
+        command.stdin(fs::File::open(&input_path).unwrap());
+        let output = bounded_output(command);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), succeeds, "{stderr}");
+        if !succeeds {
+            assert!(
+                stderr.contains("keys file contents must not be empty"),
+                "{stderr}"
+            );
+        }
+        if succeeds || force {
+            assert_eq!(fs::read_to_string(&keys).unwrap(), contents);
+        } else {
+            assert!(!keys.exists());
+        }
+    }
 }
 
 #[test]

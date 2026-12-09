@@ -15,6 +15,7 @@
 //! decryption. Entries use the same identifier
 //! rule as `.env`-derived keys: `[A-Za-z_][A-Za-z0-9_]*`.
 
+use std::collections::{BTreeMap, btree_map};
 use std::path::Path;
 
 use base64::Engine;
@@ -22,6 +23,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::config_input::deserialize_string_map;
 use crate::keys::{KeyRing, is_ident, is_private_key_var_name};
 
 /// The top-level bundle container.
@@ -40,8 +42,26 @@ pub struct Bundle {
     /// Public routing metadata: one entry per recipient.
     #[serde(default)]
     pub recipients: Vec<Recipient>,
-    /// Key name → encrypted entry.
-    pub entries: std::collections::BTreeMap<String, BundleEntry>,
+    /// Unique key names mapped to encrypted entries.
+    #[serde(deserialize_with = "deserialize_entries")]
+    pub entries: BTreeMap<String, BundleEntry>,
+}
+
+fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BundleEntry>, D::Error> {
+    deserialize_string_map(
+        deserializer,
+        |entries: &mut BTreeMap<_, _>, name, entry| match entries.entry(name) {
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+                Ok(())
+            }
+            btree_map::Entry::Occupied(slot) => {
+                Err(format!("duplicate bundle entry {:?}", slot.key()))
+            }
+        },
+    )
 }
 
 /// Public recipient metadata, parsed but not used for key selection.
@@ -83,7 +103,11 @@ pub enum Encoding {
 /// name are rejected during decryption.
 const SUITE: &str = "ecies-secp256k1-hkdf-sha256-aes-256-gcm-entry-aad";
 
-/// Parse a bundle JSON file, rejecting invalid metadata and reserved key names.
+/// Parse a bundle JSON file with at least one encrypted entry.
+///
+/// # Errors
+///
+/// Rejects malformed bundles, unsupported metadata, and duplicate, invalid or reserved entry names.
 pub fn parse_bundle(raw: &[u8], path: &Path) -> Result<Bundle, String> {
     let bundle: Bundle =
         serde_json::from_slice(raw).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -106,6 +130,12 @@ pub fn parse_bundle(raw: &[u8], path: &Path) -> Result<Bundle, String> {
             "{}: unsupported suite {:?} (expected {SUITE})",
             path.display(),
             bundle.suite
+        ));
+    }
+    if bundle.entries.is_empty() {
+        return Err(format!(
+            "{}: bundle must contain at least one entry",
+            path.display()
         ));
     }
     for name in bundle.entries.keys() {
@@ -191,7 +221,6 @@ pub fn resolve_bundle(
 mod tests {
     use super::*;
     use crate::test_util::aad_fixture::encrypt;
-    use std::collections::BTreeMap;
 
     fn test_pk_hex() -> String {
         let sk_bytes = hex::decode(crate::keys::tests::TEST_SK_HEX).unwrap();
@@ -279,6 +308,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("unsupported suite"), "{err}");
+    }
+
+    #[test]
+    fn parse_bundle_rejects_empty_entries() {
+        let raw = serde_json::json!({
+            "format": "postmaster.bundle",
+            "version": 1,
+            "suite": SUITE,
+            "recipients": [],
+            "entries": {}
+        });
+        let err = parse_bundle(raw.to_string().as_bytes(), Path::new("/test")).unwrap_err();
+        assert!(err.contains("at least one entry"), "{err}");
+    }
+
+    #[test]
+    fn parse_bundle_rejects_duplicate_entry_names() {
+        let entry = r#"{"encoding":"utf8","ciphertext":"dGVzdA=="}"#;
+        for duplicate in [r#""KEY""#, r#""\u004bEY""#] {
+            let raw = format!(
+                r#"{{"format":"postmaster.bundle","version":1,"suite":"{SUITE}","entries":{{"KEY":{entry},{duplicate}:{entry}}}}}"#
+            );
+            let error = parse_bundle(raw.as_bytes(), Path::new("/test")).unwrap_err();
+            assert!(error.contains("duplicate bundle entry \"KEY\""), "{error}");
+        }
     }
 
     #[test]

@@ -10,12 +10,18 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
+      - 'Justfile'
+      - 'rust-toolchain.toml'
+      - '.github/actions/setup-rust/**'
       - '.github/workflows/security.yml'
   pull_request:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
+      - 'Justfile'
+      - 'rust-toolchain.toml'
+      - '.github/actions/setup-rust/**'
       - '.github/workflows/security.yml'
   workflow_dispatch:
 

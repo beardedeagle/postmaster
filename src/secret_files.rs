@@ -19,6 +19,13 @@ use zeroize::Zeroizing;
 #[cfg(target_os = "macos")]
 mod acl;
 
+mod cleanup;
+mod key_publication;
+
+pub(crate) use cleanup::{cleanup_failed_launch, cleanup_written_at, prune_stale_at};
+pub use cleanup::{cleanup_written, prune_stale};
+pub(crate) use key_publication::{publish_key_file, recover_key_publication};
+
 /// Remove extended grants before writing private file contents.
 pub(crate) fn clear_file_acl(fd: impl AsFd) -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -224,18 +231,6 @@ fn check_file_stat(stat: Option<rustix::fs::Stat>) -> Result<(), String> {
     Ok(())
 }
 
-/// Publish a fresh owner-only inode beneath a pinned directory.
-/// Existing read handles retain the old contents. Failed writes remove only the new inode.
-pub(crate) fn replace_file(dir_fd: impl AsFd, name: &OsStr, value: &[u8]) -> Result<(), String> {
-    let dir_fd = dir_fd.as_fd();
-    check_file(dir_fd, name)?;
-    publish_file(dir_fd, name, value, || {
-        check_file(dir_fd, name)?;
-        Ok(Publication::Replace)
-    })
-    .map(drop)
-}
-
 enum Publication {
     Create,
     Replace,
@@ -247,21 +242,53 @@ fn publish_file(
     value: &[u8],
     check_destination: impl FnOnce() -> Result<Publication, String>,
 ) -> Result<fs::File, String> {
-    use rustix::fs::{
-        AtFlags, Mode, OFlags, RenameFlags, openat, renameat, renameat_with, unlinkat,
-    };
-    #[cfg(target_os = "macos")]
-    acl::validate(dir_fd)?;
+    validate_directory_acl(dir_fd)?;
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|e| format!("random temporary name: {e}"))?;
     let temporary = format!(".postmaster-{}", hex::encode(random));
-    let fd = openat(
+    publish_from(
         dir_fd,
-        temporary.as_str(),
+        name,
+        dir_fd,
+        OsStr::new(&temporary),
+        value,
+        check_destination,
+    )
+}
+
+fn open_private_temporary(dir: impl AsFd, temporary: &OsStr) -> Result<OwnedFd, String> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
+        dir,
+        temporary,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR,
     )
-    .map_err(|e| format!("create temporary file: {e}"))?;
+    .map_err(|e| format!("create temporary file: {e}"))
+}
+
+fn check_publication_size(len: usize) -> Result<(), String> {
+    use rustix::process::{Resource, getrlimit};
+    if getrlimit(Resource::Fsize)
+        .current
+        .is_some_and(|limit| u64::try_from(len).map_or(true, |length| length > limit))
+    {
+        return Err("value exceeds the process file-size limit".into());
+    }
+    Ok(())
+}
+
+fn publish_from(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    stage: BorrowedFd<'_>,
+    temporary: &OsStr,
+    value: &[u8],
+    check_destination: impl FnOnce() -> Result<Publication, String>,
+) -> Result<fs::File, String> {
+    use rustix::fs::{AtFlags, Mode, RenameFlags, renameat, renameat_with, unlinkat};
+    check_publication_size(value.len())?;
+    let fd = open_private_temporary(stage, temporary)?;
     let result = (|| {
         rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|e| format!("fchmod: {e}"))?;
         clear_file_acl(&fd)?;
@@ -271,20 +298,20 @@ fn publish_file(
             .map_err(|e| format!("write: {e}"))?;
         match check_destination()? {
             // Let the filesystem check for entries created after the lookup, including aliases.
-            Publication::Create => renameat_with(
-                dir_fd,
-                temporary.as_str(),
-                dir_fd,
-                name,
-                RenameFlags::NOREPLACE,
-            ),
-            Publication::Replace => renameat(dir_fd, temporary.as_str(), dir_fd, name),
+            Publication::Create => {
+                renameat_with(stage, temporary, dir, name, RenameFlags::NOREPLACE)
+            }
+            Publication::Replace => renameat(stage, temporary, dir, name),
         }
         .map_err(|e| format!("publish: {e}"))?;
         Ok(file)
     })();
-    if result.is_err() {
-        let _ = unlinkat(dir_fd, temporary.as_str(), AtFlags::empty());
+    if result.is_err()
+        && let Err(e) = unlinkat(stage, temporary, AtFlags::empty())
+    {
+        crate::server::log(&format!(
+            "remove temporary file after failed publication: {e}"
+        ));
     }
     result
 }
@@ -399,577 +426,6 @@ impl<'directory> SecretFileWriter<'directory> {
     }
 }
 
-/// Unlink the named entries beneath the pinned secrets-dir fd
-/// (best-effort) after a launch failure or observed service exit.
-/// Unlinking by name relative to the
-/// pinned fd (not by path) keeps the deletes on the inode the writes
-/// went to even if the directory path has been swapped since. The
-/// caller must only push names of successfully-written secret files
-/// here; an already-vanished entry is ignored.
-pub fn cleanup_written(dir_fd: impl AsFd, names: &[String]) {
-    let dir_fd = dir_fd.as_fd();
-    for name in names {
-        if let Err(error) = rustix::fs::unlinkat(dir_fd, name, rustix::fs::AtFlags::empty())
-            && error != rustix::io::Errno::NOENT
-        {
-            // The monitor also calls this after fork: use no allocation or stdio locks.
-            let stderr = rustix::stdio::stderr();
-            let _ = rustix::io::write(stderr, b"postmaster: cleanup: could not unlink ");
-            let _ = rustix::io::write(stderr, name.as_bytes());
-            let _ = rustix::io::write(stderr, b"\n");
-        }
-    }
-}
-
-/// Remove published values and custody-checked leftovers when materialization fails.
-pub(crate) fn cleanup_failed_launch(dir_fd: impl AsFd, dir: &Path, written: &[String]) {
-    let dir_fd = dir_fd.as_fd();
-    cleanup_written(dir_fd, written);
-    if let Err(error) = prune_stale_at(dir_fd, dir, &[]) {
-        crate::server::log(&format!(
-            "{}: failed-launch cleanup: {error}",
-            dir.display()
-        ));
-    }
-}
-
-/// Prune stale secret files from `dir` that are not in `keep_keys`. This
-/// removes plaintext files left behind by a previous launch whose config
-/// has since changed (a key removed from credential_keys or a resolved key
-/// set that no longer includes a prior entry). Best-effort: logs but does
-/// not fail if a file cannot be removed, since the primary invariant —
-/// plaintext is transient — is best served by cleaning what we can rather
-/// than aborting the launch over an unrelated stale file.
-///
-/// # Errors
-///
-/// Fails if custody cannot be verified or the directory requires its watchdog.
-pub fn prune_stale(dir: &Path, keep_keys: &[String]) -> Result<(), String> {
-    // Pin the directory by fd: O_DIRECTORY|O_NOFOLLOW rejects a symlinked or
-    // non-directory secrets dir at open, and the sentinel check, the per-entry stat,
-    // and every unlink below are all relative to the pinned inode — no path is ever
-    // re-resolved.
-    let dir_fd = match open_secrets_dir(dir) {
-        Ok(fd) => fd,
-        // If the directory does not exist yet, there is nothing to prune.
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(e @ (rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR)) => {
-            return Err(format!(
-                "{}: prune: refusing a symlinked or non-directory secrets dir ({e})",
-                dir.display()
-            ));
-        }
-        Err(e) => return Err(format!("{}: prune: {e}", dir.display())),
-    };
-    validate_projection(&dir_fd, dir)?;
-    prune_stale_at(&dir_fd, dir, keep_keys)
-}
-
-/// Prune through the same pinned directory used for verification and writes.
-pub(crate) fn prune_stale_at(
-    dir_fd: impl AsFd,
-    dir: &Path,
-    keep_keys: &[String],
-) -> Result<(), String> {
-    let dir_fd = dir_fd.as_fd();
-    crate::watchdog::require_legacy(dir_fd)?;
-    let keep: std::collections::HashSet<&str> = keep_keys.iter().map(String::as_str).collect();
-    let names = read_dir_names(dir_fd).map_err(|e| format!("{}: prune: {e}", dir.display()))?;
-    // An empty directory is trivially safe (first launch).
-    if names.is_empty() {
-        return Ok(());
-    }
-    // Managed-dir guard: non-empty and no sentinel means postmaster never wrote here —
-    // bulk deletes could hit foreign files. Refuse.
-    match rustix::fs::statat(
-        dir_fd,
-        MANAGED_SENTINEL,
-        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-    ) {
-        Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() => {}
-        _ => {
-            return Err(format!(
-                "{}: prune: no {MANAGED_SENTINEL} sentinel; refusing to bulk-delete in a directory postmaster did not write to",
-                dir.display()
-            ));
-        }
-    }
-    check_file(dir_fd, OsStr::new(MANAGED_SENTINEL))
-        .map_err(|e| format!("{}: prune: sentinel: {e}", dir.display()))?;
-    for name in &names {
-        let Some(name_str) = name.to_str() else {
-            // Every other skip in this loop logs; a foreign file with a non-UTF8 name
-            // must not persist silently.
-            crate::server::log(&format!(
-                "{}: prune: skipping non-UTF8 entry name",
-                dir.display()
-            ));
-            continue;
-        };
-        // The sentinel is infrastructure, not a secret — never prune it.
-        if name_str == MANAGED_SENTINEL || keep.contains(name_str) {
-            continue;
-        }
-        // Only unlink regular files; skip subdirectories and symlinks to
-        // avoid following attacker-controlled links in a shared dir. Both
-        // the stat (SYMLINK_NOFOLLOW) and the unlink are relative to the
-        // pinned dir fd, so a swapped entry cannot redirect either one.
-        let path = dir.join(name);
-        match rustix::fs::statat(dir_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() => {
-                if let Err(e) = check_file(dir_fd, name) {
-                    crate::server::log(&format!("{}: prune: {e}", path.display()));
-                    continue;
-                }
-                if let Err(e) = rustix::fs::unlinkat(dir_fd, name, rustix::fs::AtFlags::empty()) {
-                    crate::server::log(&format!("{}: prune: {e}", path.display()));
-                }
-            }
-            Ok(stat) => {
-                crate::server::log(&format!(
-                    "{}: prune: skipping non-file (type {:?})",
-                    path.display(),
-                    rustix::fs::FileType::from_raw_mode(stat.st_mode)
-                ));
-            }
-            Err(e) => {
-                crate::server::log(&format!("{}: prune: stat: {e}", path.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    fn tdir(tag: &str) -> crate::test_util::temp_dir::TestDir {
-        let d = crate::test_util::temp_dir::TestDir::new(tag);
-        // prune_stale requires a postmaster-managed (owner-only) dir; match real
-        // deployments.
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
-        d
-    }
-
-    #[test]
-    fn env_pairs_rejects_interior_nul() {
-        let ok = vec![("A".to_string(), Zeroizing::new(b"x\ny".to_vec()))];
-        assert_eq!(env_pairs(&ok).unwrap().len(), 1);
-        let bad = vec![("A".to_string(), Zeroizing::new(b"x\0y".to_vec()))];
-        assert!(env_pairs(&bad).unwrap_err().contains("NUL"));
-    }
-
-    #[test]
-    fn write_secret_file_writes_0600_via_pinned_fd() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tdir("write-ok");
-        let dir_fd = open_secrets_dir(&dir).unwrap();
-
-        let path = write_secret_file(&dir_fd, &dir, "KEY", b"plaintext").unwrap();
-
-        assert_eq!(fs::read(&path).unwrap(), b"plaintext");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600,
-            "secret file must be owner-only"
-        );
-        assert!(
-            dir.join(MANAGED_SENTINEL).exists(),
-            "the write drops the managed-dir sentinel (A19)"
-        );
-    }
-
-    #[test]
-    fn write_secret_file_keeps_distinct_case_keys_separate() {
-        let dir = tdir("filename-alias");
-        let fd = open_secrets_dir(&dir).unwrap();
-        let first = write_secret_file(&fd, &dir, "Case", b"old").unwrap();
-        let other = write_secret_file(&fd, &dir, "OTHER", b"other-old").unwrap();
-        let mut writer = SecretFileWriter::new(&fd, &dir);
-        writer.write("Case", b"refresh").unwrap();
-        writer.write("OTHER", b"other-new").unwrap();
-        writer.write("Case", b"first").unwrap();
-        let second = dir.join("CASE");
-
-        match fs::metadata(&second) {
-            Ok(_) => {
-                let error = writer.write("CASE", b"second").unwrap_err();
-                assert!(
-                    error.contains("filename aliases an existing entry"),
-                    "{error}"
-                );
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                assert_eq!(writer.write("CASE", b"second").unwrap(), second);
-                assert_eq!(fs::read(&second).unwrap(), b"second");
-            }
-            Err(error) => panic!("could not look up the second filename: {error}"),
-        }
-        assert_eq!(fs::read(&first).unwrap(), b"first");
-        assert_eq!(fs::read(&other).unwrap(), b"other-new");
-    }
-
-    #[test]
-    fn create_publication_preserves_an_occupied_name() {
-        let dir = tdir("publish-new");
-        let dir_fd = open_secrets_dir(&dir).unwrap();
-        fs::write(dir.join("Case"), b"existing").unwrap();
-        let name = if dir.join("CASE").exists() {
-            "CASE"
-        } else {
-            "Case"
-        };
-
-        let error = publish_file(dir_fd.as_fd(), OsStr::new(name), b"new", || {
-            Ok(Publication::Create)
-        })
-        .unwrap_err();
-
-        assert_eq!(error, format!("publish: {}", rustix::io::Errno::EXIST));
-        assert_eq!(fs::read(dir.join("Case")).unwrap(), b"existing");
-        assert_eq!(read_dir_names(&dir_fd).unwrap(), [OsString::from("Case")]);
-    }
-
-    #[test]
-    fn write_secret_file_refuses_symlink() {
-        let dir = tdir("symlink");
-        // A persistent-disk target that must never receive the plaintext.
-        let real_target = dir.join("real-target");
-        fs::write(&real_target, b"untouched").unwrap();
-        // Attacker-planted symlink at the path write_secret_file will target.
-        let link_path = dir.join("KEY");
-        std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
-
-        let dir_fd = open_secrets_dir(&dir).unwrap();
-        let result = write_secret_file(&dir_fd, &dir, "KEY", b"attacker-controlled-plaintext");
-
-        assert!(
-            result.is_err(),
-            "write_secret_file must refuse to follow a symlink at the target path"
-        );
-        assert_eq!(
-            fs::read(&real_target).unwrap(),
-            b"untouched",
-            "the symlink's target file must not be written to"
-        );
-    }
-
-    #[test]
-    fn refresh_does_not_write_to_old_handles_or_linked_inodes() {
-        use std::io::Read as _;
-        use std::os::unix::fs::MetadataExt as _;
-        let dir = tdir("refresh");
-        let fd = open_secrets_dir(&dir).unwrap();
-        let path = write_secret_file(&fd, &dir, "KEY", b"old").unwrap();
-        let old_inode = fs::metadata(&path).unwrap().ino();
-        let mut old_handle = fs::File::open(&path).unwrap();
-        write_secret_file(&fd, &dir, "KEY", b"new").unwrap();
-        assert_ne!(old_inode, fs::metadata(&path).unwrap().ino());
-        let mut old = Vec::new();
-        old_handle.read_to_end(&mut old).unwrap();
-        assert_eq!(old, b"old");
-        assert_eq!(fs::read(&path).unwrap(), b"new");
-        fs::hard_link(&path, dir.join("LINK")).unwrap();
-        assert!(write_secret_file(&fd, &dir, "KEY", b"never").is_err());
-        assert_eq!(fs::read(dir.join("LINK")).unwrap(), b"new");
-        assert!(
-            !read_dir_names(&fd)
-                .unwrap()
-                .iter()
-                .any(|n| n.to_string_lossy().starts_with(".postmaster-") && n != MANAGED_SENTINEL)
-        );
-    }
-
-    #[test]
-    fn special_secret_and_sentinel_files_fail_without_opening() {
-        let dir = tdir("special");
-        let fd = open_secrets_dir(&dir).unwrap();
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(dir.join("KEY"))
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(write_secret_file(&fd, &dir, "KEY", b"never").is_err());
-        fs::remove_file(dir.join(MANAGED_SENTINEL)).unwrap();
-        std::os::unix::fs::symlink(dir.join("target"), dir.join(MANAGED_SENTINEL)).unwrap();
-        assert!(write_secret_file(&fd, &dir, "OTHER", b"never").is_err());
-        assert!(!dir.join("target").exists());
-    }
-
-    #[test]
-    fn projection_checks_ancestors_and_preserves_sticky_and_trusted_aliases() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tdir("ancestry");
-        let shared = dir.join("shared");
-        let secret = shared.join("service");
-        fs::create_dir_all(&secret).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-        let fd = open_secrets_dir(&secret).unwrap();
-        let error = validate_projection(&fd, &secret).unwrap_err();
-        let trusted_root = crate::test_util::root_has_trusted_owner();
-        if trusted_root {
-            assert!(error.contains("untrusted replacement"), "{error}");
-        } else {
-            assert_eq!(error, "/: directory path is owned by an untrusted user");
-        }
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
-        let direct = validate_projection(&fd, &secret);
-        std::os::unix::fs::symlink(&shared, dir.join("alias")).unwrap();
-        let alias = validate_projection(&fd, &dir.join("alias/service"));
-        if trusted_root {
-            assert_eq!(direct.unwrap(), secret);
-            assert_eq!(alias.unwrap(), secret);
-            write_secret_file(&fd, &secret, "KEY", b"secret").unwrap();
-            let child = std::process::Command::new("/bin/sh")
-                .args(["-c", "cat \"$KEY_FILE\""])
-                .env("KEY_FILE", secret.join("KEY"))
-                .output()
-                .unwrap();
-            assert!(child.status.success());
-            assert_eq!(child.stdout, b"secret");
-        } else {
-            assert_eq!(direct.unwrap_err(), error);
-            assert_eq!(alias.unwrap_err(), error);
-            assert!(!secret.join("KEY").exists());
-        }
-    }
-
-    #[test]
-    fn untrusted_user_cannot_replace_exported_sticky_paths_or_receive_refreshes() {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::process::CommandExt as _;
-        if !rustix::process::geteuid().is_root() {
-            return;
-        }
-        let dir = tdir("projection-user");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let shared = dir.join("shared");
-        let service = shared.join("service");
-        fs::create_dir_all(&service).unwrap();
-        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
-        let fd = open_secrets_dir(&service).unwrap();
-        let projected = validate_projection(&fd, &service).unwrap();
-        write_secret_file(&fd, &projected, "KEY", b"protected").unwrap();
-        let attempt = std::process::Command::new("/bin/mv")
-            .arg(&service)
-            .arg(shared.join("replaced"))
-            .uid(65534)
-            .gid(65534)
-            .output()
-            .unwrap();
-        assert!(!attempt.status.success());
-        let child = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "test \"$(cat \"$KEY_FILE\")\" = protected && cat \"$CREDENTIALS_DIRECTORY/KEY\"",
-            ])
-            .env("KEY_FILE", projected.join("KEY"))
-            .env("CREDENTIALS_DIRECTORY", &projected)
-            .output()
-            .unwrap();
-        assert!(child.status.success());
-        assert_eq!(child.stdout, b"protected");
-        let foreign = service.join("FOREIGN");
-        fs::write(&foreign, b"old").unwrap();
-        fs::set_permissions(&foreign, fs::Permissions::from_mode(0o644)).unwrap();
-        rustix::fs::chown(&foreign, Some(rustix::fs::Uid::from_raw(65534)), None).unwrap();
-        assert!(write_secret_file(&fd, &service, "FOREIGN", b"never").is_err());
-        assert_eq!(fs::read(&foreign).unwrap(), b"old");
-        assert_eq!(
-            fs::metadata(&foreign).unwrap().permissions().mode() & 0o777,
-            0o644
-        );
-    }
-
-    #[test]
-    fn prune_stale_removes_unconfigured_files() {
-        let dir = tdir("prune");
-        // Simulate a previous launch that wrote KEY_A and KEY_B (the
-        // sentinel marks the directory as managed).
-        fs::write(dir.join("KEY_A"), b"old-a").unwrap();
-        fs::write(dir.join("KEY_B"), b"old-b").unwrap();
-        fs::write(dir.join(MANAGED_SENTINEL), b"").unwrap();
-
-        // New config only keeps KEY_A; KEY_B should be pruned.
-        let result = prune_stale(&dir, &["KEY_A".to_string()]);
-        let trusted_root = crate::test_util::root_has_trusted_owner();
-        if trusted_root {
-            result.unwrap();
-        } else {
-            assert_eq!(
-                result.unwrap_err(),
-                "/: directory path is owned by an untrusted user"
-            );
-        }
-
-        assert!(dir.join("KEY_A").exists(), "KEY_A should survive prune");
-        assert_eq!(dir.join("KEY_B").exists(), !trusted_root);
-        assert!(
-            dir.join(MANAGED_SENTINEL).exists(),
-            "sentinel is never pruned"
-        );
-    }
-
-    #[test]
-    fn prune_stale_refuses_unmanaged_dir() {
-        // A non-empty dir without the sentinel was never written by postmaster; bulk
-        // deletes could hit foreign files.
-        let dir = tdir("prune-unmanaged");
-        fs::write(dir.join("FOREIGN"), b"not-ours").unwrap();
-
-        let err = prune_stale(&dir, &[]).unwrap_err();
-
-        if crate::test_util::root_has_trusted_owner() {
-            assert!(err.contains("sentinel"), "{err}");
-        } else {
-            assert_eq!(err, "/: directory path is owned by an untrusted user");
-        }
-        assert!(dir.join("FOREIGN").exists(), "nothing may be deleted");
-    }
-
-    #[test]
-    fn prune_stale_refuses_linked_sentinel_and_preserves_linked_files() {
-        let dir = tdir("prune-linked");
-        let outside = tdir("prune-outside");
-        fs::write(dir.join("SECRET"), b"secret").unwrap();
-        fs::write(dir.join(MANAGED_SENTINEL), b"").unwrap();
-        fs::hard_link(dir.join(MANAGED_SENTINEL), outside.join("sentinel")).unwrap();
-
-        let err = prune_stale(&dir, &[]).unwrap_err();
-        let trusted_root = crate::test_util::root_has_trusted_owner();
-        if trusted_root {
-            assert!(err.contains("sentinel"), "{err}");
-        } else {
-            assert_eq!(err, "/: directory path is owned by an untrusted user");
-        }
-        assert!(dir.join("SECRET").exists());
-
-        fs::remove_file(outside.join("sentinel")).unwrap();
-        fs::hard_link(dir.join("SECRET"), outside.join("secret")).unwrap();
-        let result = prune_stale(&dir, &[]);
-        if trusted_root {
-            result.unwrap();
-        } else {
-            assert_eq!(
-                result.unwrap_err(),
-                "/: directory path is owned by an untrusted user"
-            );
-        }
-        assert_eq!(fs::read(dir.join("SECRET")).unwrap(), b"secret");
-        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret");
-    }
-
-    #[test]
-    fn prune_stale_refuses_symlinked_dir() {
-        // A symlink swapped in at the secrets-dir path itself must be
-        // rejected at open (O_DIRECTORY|O_NOFOLLOW), never traversed.
-        let dir = tdir("prune-symlinked");
-        let real = dir.join("real");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("FOREIGN"), b"not-ours").unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        let err = prune_stale(&link, &[]).unwrap_err();
-
-        assert!(err.contains("refusing"), "{err}");
-        assert!(real.join("FOREIGN").exists(), "nothing may be deleted");
-    }
-
-    #[test]
-    fn prune_stale_empty_dir_needs_no_sentinel() {
-        // First launch: the secrets dir exists but is empty — nothing to
-        // prune, no sentinel required.
-        let dir = tdir("prune-empty");
-        let result = prune_stale(&dir, &[]);
-        if crate::test_util::root_has_trusted_owner() {
-            result.unwrap();
-        } else {
-            assert_eq!(
-                result.unwrap_err(),
-                "/: directory path is owned by an untrusted user"
-            );
-        }
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn prune_stale_skips_non_files_and_missing_dir() {
-        let dir = tdir("prune-nonfile");
-        // A subdirectory should be skipped, not unlinked.
-        fs::create_dir(dir.join("subdir")).unwrap();
-        // A file that is kept should survive.
-        fs::write(dir.join("KEEP_ME"), b"data").unwrap();
-        // A symlink is skipped too — prune never follows links in a
-        // shared dir.
-        std::os::unix::fs::symlink(dir.join("KEEP_ME"), dir.join("a-link")).unwrap();
-        fs::write(dir.join(MANAGED_SENTINEL), b"").unwrap();
-
-        let result = prune_stale(&dir, &["KEEP_ME".to_string()]);
-        if crate::test_util::root_has_trusted_owner() {
-            result.unwrap();
-        } else {
-            assert_eq!(
-                result.unwrap_err(),
-                "/: directory path is owned by an untrusted user"
-            );
-        }
-        assert!(dir.join("KEEP_ME").exists());
-        assert!(dir.join("subdir").is_dir(), "subdir should not be removed");
-        assert!(
-            fs::symlink_metadata(dir.join("a-link"))
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "symlink should be skipped, not unlinked"
-        );
-
-        // Non-existent directory: no error, nothing to prune.
-        let ghost = dir.join("does-not-exist");
-        assert!(prune_stale(&ghost, &["X".to_string()]).is_ok());
-    }
-
-    #[test]
-    fn cleanup_written_unlinks_files() {
-        let dir = tdir("cleanup");
-        let f1 = dir.join("A");
-        let f2 = dir.join("B");
-        fs::write(&f1, b"secret-a").unwrap();
-        fs::write(&f2, b"secret-b").unwrap();
-        let dir_fd = open_secrets_dir(&dir).unwrap();
-
-        // A name that does not exist is ignored (best-effort).
-        cleanup_written(
-            &dir_fd,
-            &["A".to_string(), "B".to_string(), "MISSING".to_string()],
-        );
-
-        assert!(!f1.exists(), "cleanup should unlink f1");
-        assert!(!f2.exists(), "cleanup should unlink f2");
-    }
-
-    #[test]
-    fn failed_launch_cleans_prior_plaintext_without_unlinking_foreign_entries() {
-        let dir = tdir("failed-launch");
-        let outside = tdir("failed-launch-outside");
-        let fd = open_secrets_dir(&dir).unwrap();
-        write_secret_file(&fd, &dir, "A", b"old-a").unwrap();
-        write_secret_file(&fd, &dir, "B", b"old-b").unwrap();
-        fs::hard_link(dir.join("A"), outside.join("A")).unwrap();
-
-        assert!(write_secret_file(&fd, &dir, "A", b"new-a").is_err());
-        cleanup_failed_launch(&fd, &dir, &[]);
-
-        assert!(
-            !dir.join("B").exists(),
-            "unreached prior plaintext must be removed"
-        );
-        assert_eq!(fs::read(dir.join("A")).unwrap(), b"old-a");
-        assert_eq!(fs::read(outside.join("A")).unwrap(), b"old-a");
-    }
-}
+mod tests;

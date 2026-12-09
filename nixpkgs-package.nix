@@ -15,8 +15,8 @@
 #
 # Notes:
 # - The Rust crate lives at the repository root.
-# - We use cargoLock (preferred when a lockfile exists and there are no git deps).
-# - No native build inputs needed (pure Rust + rustix; "pure" feature on ecies avoids openssl).
+# - Use a rustPlatform with Rust 1.100.1 or newer.
+# - cargoLock vendors the crates.io dependencies and the pinned ecies Git source.
 
 { lib
 , rustPlatform
@@ -36,6 +36,7 @@ rustPlatform.buildRustPackage rec {
 
   cargoLock = {
     lockFile = src + "/Cargo.lock";
+    outputHashes."ecies-0.3.0" = "sha256-Fk6O0qfXNLoYOnGm4mjS/tsGJDH34c33YoYaPbkkJ4Q=";
   };
 
   meta = {

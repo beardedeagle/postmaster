@@ -4,11 +4,14 @@
 //! Deployment tools provide JSON configuration containing public paths,
 //! key-source names, and projection settings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 use std::ffi::OsString;
+use std::os::unix::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+
+use crate::config_input::{deserialize_string_map, validate_socket_filename};
 
 mod help;
 
@@ -21,8 +24,35 @@ pub use help::{HELP_CLEANUP, HELP_EXEC, HELP_FETCH, HELP_SETUP, HELP_TOP, HELP_W
 pub struct Config {
     /// Where the .env.keys material comes from.
     pub keys: KeysSource,
-    /// Absolute socket path → what to serve on it.
+    /// Distinct absolute Unix socket paths mapped to the credentials they serve.
+    #[serde(deserialize_with = "deserialize_credentials")]
     pub credentials: HashMap<PathBuf, Entry>,
+}
+
+fn deserialize_credentials<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<PathBuf, Entry>, D::Error> {
+    deserialize_string_map(
+        deserializer,
+        |credentials: &mut HashMap<_, _>, name, entry| {
+            let path = PathBuf::from(name);
+            if !path.is_absolute() {
+                return Err(format!("{path:?}: socket path must be absolute"));
+            }
+            validate_socket_filename(&path).map_err(|error| format!("{path:?}: {error}"))?;
+            SocketAddr::from_pathname(&path)
+                .map_err(|error| format!("{path:?}: invalid socket address: {error}"))?;
+            match credentials.entry(path) {
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                    Ok(())
+                }
+                hash_map::Entry::Occupied(slot) => {
+                    Err(format!("duplicate credential endpoint {:?}", slot.key()))
+                }
+            }
+        },
+    )
 }
 
 #[derive(Deserialize, Debug)]
@@ -52,6 +82,7 @@ pub enum SocketProtocol {
 /// rejected — same strictness as `Config`.
 pub struct Entry {
     /// Dotenv input containing encrypted values, plaintext entries, or both.
+    /// Relative paths resolve against the daemon's working directory.
     pub env_file: PathBuf,
     /// Which key inside it to serve.
     pub key: String,
@@ -119,11 +150,8 @@ pub enum Invocation {
         config: PathBuf,
         /// Validate config shape only — no decryption, no exec.
         check: bool,
-        /// Preflight: fail unless EVERY value in every env file
-        /// decrypts. Catches stale keys from a previous rotation cycle
-        /// that are valid hex but no longer match the ciphertext; under
-        /// `strict: false` any skipped/undecryptable value also aborts
-        /// the launch (fail-closed).
+        /// Reject a selected dotenv value that fails to decrypt, even under
+        /// `strict: false`. Dotenv precedence determines which values are selected.
         verify_keys: bool,
         /// Child argv — everything after `--` on the command line.
         argv: Vec<OsString>,
@@ -189,13 +217,23 @@ fn option_value(
     }
 }
 
+fn help_invocation(topic: Option<&str>, trailing: Option<OsString>) -> Result<Invocation, String> {
+    if trailing.is_some() {
+        return Err("error: --help does not take arguments".into());
+    }
+    Ok(Invocation::Help(topic.map(str::to_owned)))
+}
+
 /// Parse Unix paths and child arguments without requiring valid UTF-8.
 pub fn parse_args() -> Result<Invocation, String> {
     parse_args_from(std::env::args_os().skip(1))
 }
 
-/// Parse command-line arguments from a provided iterator. Kept simple
-/// with no external dependencies (no clap).
+/// Parse command-line arguments, preserving Unix paths and application arguments.
+///
+/// # Errors
+///
+/// Returns an error for unknown options, invalid arguments, or missing required fields.
 pub fn parse_args_from(
     args: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> Result<Invocation, String> {
@@ -204,7 +242,7 @@ pub fn parse_args_from(
     // No args: print help and fail
     if it.peek().is_none() {
         return Err(format!(
-            "{HELP_TOP}\n\nerror: no subcommand or --config provided"
+            "error: no subcommand or --config provided\n\n{HELP_TOP}"
         ));
     }
 
@@ -212,10 +250,7 @@ pub fn parse_args_from(
         // Global flags that work before any subcommand
         "--help" | "-h" => {
             it.next();
-            if it.next().is_some() {
-                return Err("error: --help does not take arguments".into());
-            }
-            Ok(Invocation::Help(None))
+            help_invocation(None, it.next())
         }
         "--version" | "-V" => {
             it.next();
@@ -247,7 +282,7 @@ pub fn parse_args_from(
             let mut server_uid = None;
             while let Some(arg) = it.next() {
                 match arg.to_str() {
-                    Some("--help" | "-h") => return Ok(Invocation::Help(Some("fetch".into()))),
+                    Some("--help" | "-h") => return help_invocation(Some("fetch"), it.next()),
                     Some("--protocol") => {
                         let value = option_value(&mut it, "--protocol", protocol.is_some())?;
                         protocol = Some(match value.to_str() {
@@ -274,6 +309,12 @@ pub fn parse_args_from(
                             return Err("error: fetch takes exactly one socket path".into());
                         }
                         break;
+                    }
+                    _ if arg.as_encoded_bytes().starts_with(b"--") => {
+                        return Err(format!(
+                            "error: fetch: unknown option `{}`\n\n{HELP_FETCH}",
+                            arg.to_string_lossy()
+                        ));
                     }
                     _ if path.is_none() => path = Some(PathBuf::from(arg)),
                     _ => {
@@ -310,7 +351,7 @@ pub fn parse_args_from(
                     }
                     "--check" => check = true,
                     "--verify-keys" => verify_keys = true,
-                    "--help" | "-h" => return Ok(Invocation::Help(Some("exec".into()))),
+                    "--help" | "-h" => return help_invocation(Some("exec"), it.next()),
                     "--" => {
                         argv = it.collect();
                         break;
@@ -368,7 +409,7 @@ pub fn parse_args_from(
                             keys_dir.is_some(),
                         )?));
                     }
-                    "--help" | "-h" => return Ok(Invocation::Help(Some("setup".into()))),
+                    "--help" | "-h" => return help_invocation(Some("setup"), it.next()),
                     _ => {
                         return Err(format!(
                             "error: setup: unknown option `{}`\n\n{HELP_SETUP}",
@@ -406,7 +447,7 @@ pub fn parse_args_from(
                             config.is_some(),
                         )?));
                     }
-                    "--help" | "-h" => return Ok(Invocation::Help(Some(command.into()))),
+                    "--help" | "-h" => return help_invocation(Some(command), it.next()),
                     _ => {
                         return Err(format!(
                             "error: {command}: unknown option `{}`\n\n{help}",
@@ -465,401 +506,4 @@ pub fn parse_args_from(
 #[cfg(test)]
 #[allow(unused_qualifications, clippy::panic, clippy::unwrap_used)]
 /// Tests for CLI argument parsing.
-mod tests {
-    use super::*;
-
-    fn parse(v: &[&str]) -> Result<Invocation, String> {
-        parse_args_from(v.iter().map(ToString::to_string))
-    }
-
-    #[test]
-    fn parse_exec() {
-        match parse(&[
-            "exec", "--config", "/e.json", "--", "/bin/app", "--flag", "x",
-        ]) {
-            Ok(Invocation::Exec {
-                config,
-                check,
-                verify_keys,
-                argv,
-            }) => {
-                assert_eq!(config, PathBuf::from("/e.json"));
-                assert!(!check);
-                assert!(!verify_keys);
-                assert_eq!(argv, vec!["/bin/app", "--flag", "x"]);
-            }
-            other => panic!("expected Exec, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_exec_check() {
-        match parse(&["exec", "--config", "/e.json", "--check"]) {
-            Ok(Invocation::Exec {
-                config,
-                check,
-                argv,
-                ..
-            }) => {
-                assert_eq!(config, PathBuf::from("/e.json"));
-                assert!(check);
-                assert!(argv.is_empty());
-            }
-            other => panic!("expected Exec check, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_exec_verify_keys() {
-        match parse(&[
-            "exec",
-            "--config",
-            "/e.json",
-            "--verify-keys",
-            "--",
-            "/bin/app",
-        ]) {
-            Ok(Invocation::Exec {
-                config,
-                check,
-                verify_keys,
-                argv,
-            }) => {
-                assert_eq!(config, PathBuf::from("/e.json"));
-                assert!(!check);
-                assert!(verify_keys);
-                assert_eq!(argv, vec!["/bin/app"]);
-            }
-            other => panic!("expected Exec with --verify-keys, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parse_exec_requires_command() {
-        assert!(parse(&["exec", "--config", "/e.json"]).is_err());
-        assert!(parse(&["exec", "--config", "/e.json", "--"]).is_err());
-        assert!(parse(&["exec", "--config", "/e.json", "--check", "--", "/bin/app"]).is_err());
-    }
-
-    #[test]
-    fn contradictory_verification_and_mutation_flags_are_rejected() {
-        assert!(
-            parse(&["exec", "--config", "/e.json", "--check", "--verify-keys"])
-                .unwrap_err()
-                .contains("conflicts")
-        );
-        assert!(
-            parse(&["setup", "--config", "/e.json", "--recheck", "--force"])
-                .unwrap_err()
-                .contains("conflicts")
-        );
-    }
-
-    #[test]
-    fn paths_and_child_arguments_preserve_non_utf8_bytes() {
-        use std::os::unix::ffi::OsStringExt as _;
-
-        let path = OsString::from_vec(b"/tmp/config-\xff".to_vec());
-        let child_arg = OsString::from_vec(b"arg-\xfe".to_vec());
-        let invocation = parse_args_from([
-            OsString::from("exec"),
-            OsString::from("--config"),
-            path.clone(),
-            OsString::from("--"),
-            OsString::from("/bin/app"),
-            child_arg.clone(),
-        ])
-        .unwrap();
-        match invocation {
-            Invocation::Exec { config, argv, .. } => {
-                assert_eq!(config.as_os_str(), path);
-                assert_eq!(argv[1], child_arg);
-            }
-            other => panic!("expected Exec, got {other:?}"),
-        }
-        assert!(matches!(
-            parse_args_from([OsString::from("fetch"), path.clone()]).unwrap(),
-            Invocation::Fetch { path: parsed, .. } if parsed.as_os_str() == path
-        ));
-        assert!(parse_args_from([child_arg]).is_err());
-    }
-
-    #[test]
-    fn parse_fetch_and_serve_still_work() {
-        assert!(matches!(
-            parse(&["fetch", "/s.sock"]),
-            Ok(Invocation::Fetch { .. })
-        ));
-        assert!(matches!(
-            parse(&["--config", "/c.json", "--bind"]),
-            Ok(Invocation::Serve(Args { bind: true, .. }))
-        ));
-    }
-
-    #[test]
-    fn fetch_protocol_and_server_identity_are_explicit() {
-        assert!(matches!(
-            parse(&["fetch", "socket"]),
-            Ok(Invocation::Fetch {
-                protocol: SocketProtocol::Raw,
-                server_uid: None,
-                ..
-            })
-        ));
-        for protocol in ["raw", "framed"] {
-            assert!(matches!(
-                parse(&["fetch", "--protocol", protocol, "socket", "--server-uid", "42"]),
-                Ok(Invocation::Fetch { protocol: parsed, server_uid: Some(42), .. })
-                    if parsed == if protocol == "raw" { SocketProtocol::Raw } else { SocketProtocol::Framed }
-            ));
-        }
-        for args in [
-            vec!["fetch", "--protocol", "framed", "socket"],
-            vec!["fetch", "--protocol", "auto", "socket"],
-            vec!["fetch", "--protocol"],
-            vec!["fetch", "--server-uid", "user", "socket"],
-            vec!["fetch", "--server-uid", "4294967296", "socket"],
-            vec!["fetch", "--server-uid", "-1", "socket"],
-            vec!["fetch", "--server-uid"],
-            vec!["fetch", "first", "second"],
-        ] {
-            assert!(
-                parse(&args).is_err(),
-                "accepted invalid arguments: {args:?}"
-            );
-        }
-        assert!(matches!(
-            parse(&["fetch", "--", "--protocol"]),
-            Ok(Invocation::Fetch { path, protocol: SocketProtocol::Raw, .. }) if path.as_os_str() == "--protocol"
-        ));
-    }
-
-    #[test]
-    fn parse_help_top_level() {
-        assert!(matches!(parse(&["--help"]), Ok(Invocation::Help(None))));
-        assert!(matches!(parse(&["-h"]), Ok(Invocation::Help(None))));
-    }
-
-    #[test]
-    fn parse_help_subcommand() {
-        assert!(matches!(parse(&["help"]), Ok(Invocation::Help(None))));
-        assert!(matches!(
-            parse(&["help", "exec"]),
-            Ok(Invocation::Help(Some(s))) if s == "exec"
-        ));
-        assert!(matches!(
-            parse(&["help", "setup"]),
-            Ok(Invocation::Help(Some(s))) if s == "setup"
-        ));
-    }
-
-    #[test]
-    fn parse_version() {
-        assert!(matches!(parse(&["--version"]), Ok(Invocation::Version)));
-        assert!(matches!(parse(&["-V"]), Ok(Invocation::Version)));
-    }
-
-    #[test]
-    fn parse_no_args_fails() {
-        assert!(parse(&[]).is_err());
-    }
-
-    #[test]
-    fn config_rejects_unknown_fields_in_nested_entry() {
-        // The nested credential Entry is as strict as the top-level Config — an unknown
-        // field is a binding bug, not something to silently ignore.
-        let raw = serde_json::json!({
-            "keys": {"file": "/run/postmaster/.env.keys"},
-            "credentials": {
-                "/run/cred.sock": {"env_file": "/nix/store/x/.env", "key": "DB_URL", "bogus": 1}
-            }
-        });
-        let err = serde_json::from_value::<Config>(raw).unwrap_err();
-        assert!(err.to_string().contains("unknown field"), "{err}");
-
-        // A well-formed config still parses.
-        let raw = serde_json::json!({
-            "keys": {"credential": "postmaster-keys"},
-            "credentials": {
-                "/run/cred.sock": {"env_file": "/nix/store/x/.env", "key": "DB_URL", "env_file_sha256": ["0000000000000000000000000000000000000000000000000000000000000000"], "peer_user": "_www"}
-            }
-        });
-        let config = serde_json::from_value::<Config>(raw).unwrap();
-        assert_eq!(
-            config.credentials.values().next().unwrap().protocol,
-            SocketProtocol::Raw
-        );
-    }
-
-    #[test]
-    fn parse_unknown_subcommand_fails() {
-        let err = parse(&["bogus"]).unwrap_err();
-        assert!(err.contains("unknown subcommand"), "{err}");
-        assert!(err.contains("Try `postmaster help`"), "{err}");
-    }
-
-    #[test]
-    fn parse_help_in_exec_subcommand() {
-        assert!(matches!(
-            parse(&["exec", "--help"]),
-            Ok(Invocation::Help(Some(s))) if s == "exec"
-        ));
-    }
-
-    #[test]
-    fn parse_help_in_setup_subcommand() {
-        assert!(matches!(
-            parse(&["setup", "--help"]),
-            Ok(Invocation::Help(Some(s))) if s == "setup"
-        ));
-    }
-
-    #[test]
-    fn parse_setup_flags() {
-        assert!(matches!(
-            parse(&["setup", "--config", "/e.json", "--recheck"]),
-            Ok(Invocation::Setup { recheck: true, .. })
-        ));
-        assert!(matches!(
-            parse(&["setup", "--config", "/e.json", "--unattended"]),
-            Ok(Invocation::Setup {
-                unattended: true,
-                ..
-            })
-        ));
-        assert!(matches!(
-            parse(&["setup", "--config", "/e.json", "--force"]),
-            Ok(Invocation::Setup { force: true, .. })
-        ));
-        assert!(matches!(
-            parse(&["setup", "--config", "/e.json", "--keys-dir", "/custom"]),
-            Ok(Invocation::Setup { keys_dir: Some(p), .. }) if &*p == std::path::Path::new("/custom")
-        ));
-    }
-
-    #[test]
-    fn parse_cleanup() {
-        assert!(matches!(
-            parse(&["cleanup", "--config", "/e.json"]),
-            Ok(Invocation::Cleanup { config }) if &*config == std::path::Path::new("/e.json")
-        ));
-        assert!(parse(&["cleanup"]).is_err());
-        assert!(parse(&["cleanup", "--config"]).is_err());
-    }
-
-    #[test]
-    fn parse_watchdog_requires_exactly_one_config() {
-        assert!(matches!(
-            parse(&["watchdog", "--config", "/run/postmaster/watchdog.json"]),
-            Ok(Invocation::Watchdog { config })
-                if config.as_os_str() == "/run/postmaster/watchdog.json"
-        ));
-        for args in [
-            &["watchdog"][..],
-            &["watchdog", "--config"],
-            &["watchdog", "--config", "a.json", "--config", "b.json"],
-            &["watchdog", "--config", "a.json", "--bind"],
-        ] {
-            assert!(parse(args).is_err(), "accepted {args:?}");
-        }
-        assert!(matches!(
-            parse(&["watchdog", "--help"]),
-            Ok(Invocation::Help(Some(command))) if command == "watchdog"
-        ));
-    }
-
-    #[test]
-    fn parse_help_in_cleanup_subcommand() {
-        assert!(matches!(
-            parse(&["cleanup", "--help"]),
-            Ok(Invocation::Help(Some(s))) if s == "cleanup"
-        ));
-    }
-
-    #[test]
-    fn parse_help_in_fetch_subcommand() {
-        // Fetch accepts --help/-h without treating either flag as a socket path.
-        assert!(matches!(
-            parse(&["fetch", "--help"]),
-            Ok(Invocation::Help(Some(s))) if s == "fetch"
-        ));
-        assert!(matches!(
-            parse(&["fetch", "-h"]),
-            Ok(Invocation::Help(Some(s))) if s == "fetch"
-        ));
-        // The real path still parses.
-        assert!(matches!(
-            parse(&["fetch", "/run/pm/s.sock"]),
-            Ok(Invocation::Fetch { path, .. }) if &*path == std::path::Path::new("/run/pm/s.sock")
-        ));
-    }
-
-    #[test]
-    fn parse_rejects_flag_as_option_value() {
-        // A value-taking option must not swallow the following flag as its value.
-        let err = parse(&["exec", "--config", "--check"]).unwrap_err();
-        assert!(err.contains("--config"), "{err}");
-        assert!(err.contains("--check"), "{err}");
-        let err = parse(&["setup", "--keys-dir", "--force", "--config", "/e.json"]).unwrap_err();
-        assert!(err.contains("--keys-dir"), "{err}");
-        assert!(parse(&["exec", "--config"]).is_err());
-    }
-
-    #[test]
-    fn parse_rejects_repeated_value_options() {
-        let cases: &[(&[&str], &str)] = &[
-            (
-                &["exec", "--check", "--config", "a", "--config", "b"],
-                "--config",
-            ),
-            (&["setup", "--config", "a", "--config", "b"], "--config"),
-            (&["cleanup", "--config", "a", "--config", "b"], "--config"),
-            (&["--config", "a", "--config", "b"], "--config"),
-            (
-                &[
-                    "setup",
-                    "--config",
-                    "a",
-                    "--keys-dir",
-                    "a",
-                    "--keys-dir",
-                    "b",
-                ],
-                "--keys-dir",
-            ),
-            (
-                &["fetch", "--server-uid", "1", "--server-uid", "2", "socket"],
-                "--server-uid",
-            ),
-            (
-                &[
-                    "fetch",
-                    "--protocol",
-                    "framed",
-                    "--protocol",
-                    "raw",
-                    "socket",
-                ],
-                "--protocol",
-            ),
-            (
-                &[
-                    "fetch",
-                    "--protocol",
-                    "raw",
-                    "--protocol",
-                    "framed",
-                    "socket",
-                ],
-                "--protocol",
-            ),
-        ];
-        for (args, flag) in cases {
-            assert_eq!(
-                parse(args).unwrap_err(),
-                format!("error: {flag} may only be specified once"),
-                "{args:?}"
-            );
-        }
-    }
-}
+mod tests;

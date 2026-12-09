@@ -1,7 +1,7 @@
 //! Dotenv syntax from dotenvy 0.15.7 with bounded expansion and redacted errors.
 //! MIT notice: `licenses/dotenvy-MIT.txt`.
 
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
 
 use std::collections::HashMap;
@@ -18,12 +18,19 @@ const MAX_ENTRIES: usize = 65_536;
 
 type ParsedLine = Result<Option<(String, Zeroizing<String>)>>;
 
+#[derive(Clone, Copy)]
+enum Input {
+    Artifact,
+    KeyFile,
+}
+
 fn parse_line(
     line: &str,
     substitution_data: &mut HashMap<String, Option<Zeroizing<String>>>,
     budget: &mut Budget,
+    input: Input,
 ) -> ParsedLine {
-    let mut parser = LineParser::new(line, substitution_data, budget);
+    let mut parser = LineParser::new(line, substitution_data, budget, input);
     parser.parse_line()
 }
 
@@ -31,6 +38,7 @@ struct LineParser<'parse> {
     substitution_data: &'parse mut HashMap<String, Option<Zeroizing<String>>>,
     line: &'parse str,
     budget: &'parse mut Budget,
+    input: Input,
 }
 
 impl<'parse> LineParser<'parse> {
@@ -38,11 +46,13 @@ impl<'parse> LineParser<'parse> {
         line: &'parse str,
         substitution_data: &'parse mut HashMap<String, Option<Zeroizing<String>>>,
         budget: &'parse mut Budget,
+        input: Input,
     ) -> LineParser<'parse> {
         LineParser {
             substitution_data,
             line: line.trim_end(),
             budget,
+            input,
         }
     }
 
@@ -76,7 +86,7 @@ impl<'parse> LineParser<'parse> {
             return Ok(Some((key, Zeroizing::new(String::new()))));
         }
 
-        let parsed_value = parse_value(self.line, self.substitution_data)?;
+        let parsed_value = parse_value(self.line, self.substitution_data, self.input)?;
         self.budget.retain(key.len() + parsed_value.len())?;
         self.substitution_data
             .insert(key.clone(), Some(parsed_value.clone()));
@@ -129,7 +139,8 @@ enum SubstitutionMode {
 
 fn parse_value(
     input: &str,
-    substitution_data: &mut HashMap<String, Option<Zeroizing<String>>>,
+    substitution_data: &HashMap<String, Option<Zeroizing<String>>>,
+    kind: Input,
 ) -> Result<Zeroizing<String>> {
     let mut strong_quote = false; // '
     let mut weak_quote = false; // "
@@ -177,7 +188,12 @@ fn parse_value(
                         if c == '{' && substitution_name.is_empty() {
                             substitution_mode = SubstitutionMode::EscapedBlock;
                         } else {
-                            apply_substitution(substitution_data, &substitution_name, &mut output)?;
+                            apply_substitution(
+                                substitution_data,
+                                &substitution_name,
+                                &mut output,
+                                kind,
+                            )?;
                             substitution_name.clear();
                             if c == '$' {
                                 substitution_mode = if !strong_quote && !escaped {
@@ -194,7 +210,12 @@ fn parse_value(
                     SubstitutionMode::EscapedBlock => {
                         if c == '}' {
                             substitution_mode = SubstitutionMode::None;
-                            apply_substitution(substitution_data, &substitution_name, &mut output)?;
+                            apply_substitution(
+                                substitution_data,
+                                &substitution_name,
+                                &mut output,
+                                kind,
+                            )?;
                             substitution_name.clear();
                         } else {
                             substitution_name.push(c);
@@ -232,7 +253,7 @@ fn parse_value(
     if substitution_mode == SubstitutionMode::EscapedBlock || strong_quote || weak_quote {
         Err(INVALID)
     } else {
-        apply_substitution(substitution_data, &substitution_name, &mut output)?;
+        apply_substitution(substitution_data, &substitution_name, &mut output, kind)?;
         Ok(output)
     }
 }
@@ -241,8 +262,9 @@ fn apply_substitution(
     substitution_data: &HashMap<String, Option<Zeroizing<String>>>,
     substitution_name: &str,
     output: &mut String,
+    kind: Input,
 ) -> Result<()> {
-    if super::is_private_key_var_name(substitution_name) {
+    if matches!(kind, Input::Artifact) && super::is_private_key_var_name(substitution_name) {
         return Err("private-key variables cannot be interpolated");
     }
     if let Ok(value) = env::var(substitution_name) {
@@ -420,7 +442,7 @@ pub(super) fn read(
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(format!("{}: not a regular file", path.display()));
     }
-    let raw = Zeroizing::new(crate::server::read_capped(std::fs::File::from(fd), path)?);
+    let raw = crate::server::read_capped(std::fs::File::from(fd), path)?;
     if raw.len() > MAX_PARSED_BYTES.saturating_sub(budget.input_bytes) {
         return Err(format!("{}: {LIMIT}", path.display()));
     }
@@ -435,17 +457,32 @@ pub(super) fn read(
             ));
         }
     }
-    parse(&raw, budget).map_err(|e| format!("{}: {e}", path.display()))
+    parse(&raw, budget, Input::Artifact).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn parse(raw: &[u8], budget: &mut Budget) -> Result<Vec<(String, Zeroizing<String>)>> {
-    let lines = QuotedLines {
-        buf: BufReader::new(raw),
-    };
+/// Parse a custody-checked key file, preserving dotenv interpolation between keys.
+pub(super) fn parse_key_file(
+    raw: &[u8],
+    path: &Path,
+) -> std::result::Result<Vec<(String, Zeroizing<String>)>, String> {
+    parse(raw, &mut Budget::default(), Input::KeyFile).map_err(|e| {
+        format!(
+            "keys file {}: cannot read or parse dotenv: {e}",
+            path.display()
+        )
+    })
+}
+
+fn parse(
+    raw: &[u8],
+    budget: &mut Budget,
+    input: Input,
+) -> Result<Vec<(String, Zeroizing<String>)>> {
+    let lines = QuotedLines { buf: raw };
     let mut substitutions = HashMap::new();
     let mut values = Vec::new();
     for line in lines {
-        if let Some(pair) = parse_line(&line?, &mut substitutions, budget)? {
+        if let Some(pair) = parse_line(&line?, &mut substitutions, budget, input)? {
             values.push(pair);
         }
     }
@@ -466,16 +503,21 @@ mod tests {
             "POSTMASTER_KEY_FILE",
         ] {
             let input = format!("{name}=PRIVATE_SENTINEL\nALIAS=${{{name}}}\n");
-            let error = parse(input.as_bytes(), &mut Budget::default()).unwrap_err();
+            let error =
+                parse(input.as_bytes(), &mut Budget::default(), Input::Artifact).unwrap_err();
             assert_eq!(error, "private-key variables cannot be interpolated");
         }
-        let literal = parse(b"A='${DOTENV_PRIVATE_KEY}'\n", &mut Budget::default()).unwrap();
+        let literal = parse(
+            b"A='${DOTENV_PRIVATE_KEY}'\n",
+            &mut Budget::default(),
+            Input::Artifact,
+        )
+        .unwrap();
         assert_eq!(&*literal[0].1, "${DOTENV_PRIVATE_KEY}");
     }
 
     #[test]
     fn matches_dotenv_grammar_and_substitution() {
-        let _guard = crate::test_util::ENV_LOCK.lock().unwrap();
         let corpus = [
             "",
             "# comment\n",
@@ -518,7 +560,7 @@ mod tests {
         for input in corpus {
             let expected = dotenvy::from_read_iter(input.as_bytes())
                 .collect::<std::result::Result<Vec<_>, _>>();
-            let actual = parse(input.as_bytes(), &mut Budget::default());
+            let actual = parse(input.as_bytes(), &mut Budget::default(), Input::Artifact);
             match (expected, actual) {
                 (Ok(expected), Ok(actual)) => assert_eq!(
                     expected,
@@ -542,19 +584,22 @@ mod tests {
         }
         assert!(input.len() < 2048);
         assert_eq!(
-            parse(input.as_bytes(), &mut Budget::default()).unwrap_err(),
+            parse(input.as_bytes(), &mut Budget::default(), Input::Artifact).unwrap_err(),
             LIMIT
         );
         let input = "DOTENV_METADATA=\n".repeat(MAX_ENTRIES + 1);
         assert_eq!(
-            parse(input.as_bytes(), &mut Budget::default()).unwrap_err(),
+            parse(input.as_bytes(), &mut Budget::default(), Input::Artifact).unwrap_err(),
             LIMIT
         );
         let mut budget = Budget {
             bytes: MAX_PARSED_BYTES,
             ..Budget::default()
         };
-        assert_eq!(parse(b"A=x\n", &mut budget).unwrap_err(), LIMIT);
+        assert_eq!(
+            parse(b"A=x\n", &mut budget, Input::Artifact).unwrap_err(),
+            LIMIT
+        );
     }
 
     #[test]

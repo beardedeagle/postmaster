@@ -251,8 +251,9 @@ Postmaster clients can select framed endpoints with a versioned length header
 and an expected listener UID. Raw endpoints keep the direct systemd format.
 Both use local Unix sockets and share the same secret resolution and peer ACLs.
 
-On Linux, postmaster is socket-activated: the `postmaster-credd.socket`
-unit owns the sockets and the daemon inherits them via `sd_listen_fds`.
+On Linux, postmaster takes ownership of the listeners it inherits from
+the `postmaster-credd.socket` unit. It reads `LISTEN_PID` and `LISTEN_FDS`
+to identify the inherited descriptors.
 On macOS it runs `--bind` (launchd has no socket-credential contract),
 owning the same per-(service,key) socket paths itself; the syscall layer
 is `cfg`-gated (`SO_PEERCRED`→`getpeereid`, `prctl`/`mlockall`→core-limit +
@@ -269,7 +270,9 @@ and per-mode injection rules are the cross-binding contract at
 ## Dependency policy
 
 Source builds require Rust 1.100.1 or newer. The flake exports packages and
-an overlay, not NixOS or nix-darwin service modules. Deployment integrations
+an overlay. When using the overlay with your own nixpkgs, also include
+`rust-overlay.overlays.default` to supply the Rust toolchain. NixOS and
+nix-darwin service modules belong to the deployment integrations, which
 own the service units, RAM-backed storage, and hardening described above.
 
 The runtime dependencies are:

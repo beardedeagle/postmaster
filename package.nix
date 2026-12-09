@@ -2,10 +2,7 @@
 
 let
   cargoToml = lib.importTOML ./Cargo.toml;
-  # Build a rustPlatform from the latest stable rust-overlay toolchain.
-  # nixos-25.05's rustPlatform ships rustc 1.86.0, below Cargo.toml's
-  # Rust 1.100.1 minimum. rust-overlay provides newer toolchains
-  # independent of the nixpkgs channel.
+  # Select the newest stable Rust recorded in the pinned rust-overlay input.
   rustPlatform = makeRustPlatform {
     rustc = rust-bin.stable.latest.rust;
     cargo = rust-bin.stable.latest.cargo;

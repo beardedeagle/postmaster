@@ -143,10 +143,29 @@ impl TestPty {
 }
 
 impl Drop for TestPty {
+    #[allow(clippy::print_stderr)]
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Err(e) = child.kill() {
+                eprintln!("stop terminal test child: {e}");
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(None) => {
+                        eprintln!("terminal test child did not exit before the cleanup deadline");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("reap terminal test child: {e}");
+                        return;
+                    }
+                }
+            }
         }
     }
 }

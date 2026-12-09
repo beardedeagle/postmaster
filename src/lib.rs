@@ -4,8 +4,11 @@
 //! logic to tests without launching the binary entry point.
 
 mod aad;
+#[cfg(target_os = "linux")]
+mod activation_fds;
 pub mod adapter;
 pub mod cli;
+mod config_input;
 pub mod exec_config;
 pub mod keys;
 pub mod launcher;
@@ -87,7 +90,7 @@ pub fn main() -> std::process::ExitCode {
                 None | Some("help") => config::HELP_TOP,
                 Some(unknown) => {
                     eprintln!("error: unknown subcommand `{unknown}` for help");
-                    eprintln!("\nAvailable subcommands: exec, fetch, setup, cleanup");
+                    eprintln!("\nAvailable subcommands: exec, fetch, setup, cleanup, watchdog");
                     return std::process::ExitCode::FAILURE;
                 }
             };

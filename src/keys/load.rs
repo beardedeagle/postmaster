@@ -1,9 +1,8 @@
 //! `.env.keys` loading with directory custody and opened-inode checks.
 
+use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
 use std::path::Path;
-
-use zeroize::Zeroizing;
 
 use super::KeyRing;
 use crate::adapter::KeyNaming;
@@ -33,22 +32,25 @@ pub(super) fn open_key_file_parent(path: &Path) -> Result<OwnedFd, String> {
     Ok(dir_fd)
 }
 
-/// Open a regular keys file relative to its parent and check its source's custody rules.
-///
-/// # Errors
-///
-/// Returns an error for an invalid path, inaccessible or untrusted ancestry,
-/// or an opened inode that fails type, ownership, permission, or ACL checks.
-pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::fs::File, String> {
-    // A trailing slash or `/.` must still require a directory, as with open(path).
-    let name = path
-        .file_name()
+/// Use the literal final component so setup and loading agree on the file name.
+pub(super) fn key_file_name(path: &Path) -> Result<&OsStr, String> {
+    path.file_name()
         .filter(|name| {
             path.as_os_str()
                 .as_encoded_bytes()
                 .ends_with(name.as_encoded_bytes())
         })
-        .ok_or_else(|| format!("keys file {}: not a regular file", path.display()))?;
+        .ok_or_else(|| format!("keys file {}: not a regular file", path.display()))
+}
+
+/// Open a regular keys file relative to its parent and check its source's custody rules.
+///
+/// # Errors
+///
+/// Returns an error for an invalid path, inaccessible or untrusted ancestry,
+/// or an opened inode that fails type, link count, ownership, permission, or ACL checks.
+pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::fs::File, String> {
+    let name = key_file_name(path)?;
     let dir_fd = open_key_file_parent(path)?;
     let oflags = rustix::fs::OFlags::RDONLY
         | rustix::fs::OFlags::NOFOLLOW
@@ -70,6 +72,12 @@ pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::f
             path.display()
         ));
     }
+    if matches!(source, KeyFileSource::File) && stat.st_nlink != 1 {
+        return Err(format!(
+            "keys file {}: refusing a hard-linked keys file",
+            path.display()
+        ));
+    }
     let euid = rustix::process::geteuid().as_raw();
     #[cfg(target_os = "linux")]
     if matches!(source, KeyFileSource::Credential) && stat.st_uid == 0 && euid != 0 {
@@ -77,8 +85,6 @@ pub(super) fn open_key_file(path: &Path, source: KeyFileSource) -> Result<std::f
             .map_err(|e| format!("keys file {}: {e}", path.display()))?;
         return Ok(std::fs::File::from(fd));
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = source;
 
     let mode = rustix::fs::Mode::from_bits_truncate(stat.st_mode);
     // Reject group or world accessibility. 0o077 masks both RWXG and RWXO.
@@ -190,14 +196,7 @@ pub(super) fn load_from_source(
 ) -> Result<KeyRing, String> {
     let file = open_key_file(path, source)?;
     let contents = crate::server::read_capped(file, path)?;
-    let iter = dotenvy::from_read_iter(contents.as_slice());
-    let mut pairs = Vec::new();
-    for item in iter {
-        // Parser diagnostics include input that may contain a private key.
-        let (k, v) =
-            item.map_err(|_| format!("keys file {}: cannot read or parse dotenv", path.display()))?;
-        pairs.push((k, Zeroizing::new(v)));
-    }
+    let pairs = super::dotenv::parse_key_file(&contents, path)?;
     KeyRing::from_pairs(pairs, namings).map_err(|e| format!("keys file {}: {e}", path.display()))
 }
 
@@ -385,6 +384,31 @@ mod native_key_files {
                 .unwrap_err()
                 .contains("size cap")
         );
+    }
+
+    #[test]
+    fn load_preserves_key_file_substitution_and_rotation() {
+        let first = "11".repeat(32);
+        let second = "22".repeat(32);
+        with_temp_keys(
+            &format!(
+                "export FIXTURE_FIRST='{first}'\nFIXTURE_SECOND={second}\nDOTENV_PRIVATE_KEY=\"${{FIXTURE_FIRST}},${{FIXTURE_SECOND}}\"\n"
+            ),
+            |path| {
+                let ring = KeyRing::load(path, &[KeyNaming::Env]).unwrap();
+                let keys = ring.candidates("DOTENV_PRIVATE_KEY").unwrap();
+                assert_eq!(*keys[0], [0x11; 32]);
+                assert_eq!(*keys[1], [0x22; 32]);
+            },
+        );
+    }
+
+    #[test]
+    fn load_rejects_over_budget_key_file_assignments() {
+        with_temp_keys(&"FIXTURE_UNUSED=\n".repeat(65_537), |path| {
+            let error = KeyRing::load(path, &[KeyNaming::Env]).unwrap_err();
+            assert!(error.contains("dotenv resource limit exceeded"), "{error}");
+        });
     }
 
     #[test]

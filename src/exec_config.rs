@@ -5,13 +5,16 @@
 //! all validation functions that check config shape without touching
 //! local secret material or the host filesystem.
 
-use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::os::unix::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
+use rustix::net::SocketAddrUnix;
 use serde::Deserialize;
 
 use crate::adapter::KeyNaming;
 use crate::cli::SocketProtocol;
+use crate::config_input::validate_socket_filename;
 
 /// Public launcher configuration shared by deployment integrations.
 /// Contains input paths, key-source names, and projection settings, not secret values.
@@ -68,7 +71,7 @@ pub struct ExecConfig {
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialSocket {
-    /// Relative or absolute Unix socket path.
+    /// Relative or absolute Unix pathname checked against the runtime address limit.
     pub path: PathBuf,
     /// Wire protocol configured on the corresponding daemon entry.
     pub protocol: SocketProtocol,
@@ -167,25 +170,22 @@ fn validate_mode_required_fields(cfg: &ExecConfig) -> Result<(), String> {
             if cfg.credential_keys.is_empty() {
                 return Err("credentials mode requires credential_keys".into());
             }
-            validate_ident_list("credential_keys", &cfg.credential_keys)?;
+            validate_credential_keys(&cfg.credential_keys)?;
             if !cfg.sockets.is_empty() {
                 if cfg.secrets_dir.is_none() {
                     return Err("credentials(fetch) mode requires secrets_dir".into());
                 }
                 for key in &cfg.credential_keys {
-                    match cfg.sockets.get(key) {
-                        None => return Err(format!("{key}: no socket mapped in exec config")),
-                        Some(socket) if socket.path.as_os_str().is_empty() => {
-                            return Err(format!("{key}: socket path must not be empty"));
-                        }
-                        Some(_) => {}
-                    }
+                    let socket = cfg
+                        .sockets
+                        .get(key)
+                        .ok_or_else(|| format!("{key}: no socket mapped in exec config"))?;
+                    validate_socket_filename(&socket.path)
+                        .map_err(|error| format!("{key}: {error}"))?;
+                    SocketAddrUnix::new(socket.path.as_path())
+                        .map_err(|error| format!("{key}: invalid socket address: {error}"))?;
                 }
-                if cfg
-                    .sockets
-                    .keys()
-                    .any(|key| !cfg.credential_keys.contains(key))
-                {
+                if cfg.sockets.len() != cfg.credential_keys.len() {
                     return Err("sockets contains a key absent from credential_keys".into());
                 }
             }
@@ -278,16 +278,8 @@ fn validate_watchdog_socket(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("watchdog_socket must be an absolute path".into());
     }
-    let name = path
-        .as_os_str()
-        .as_encoded_bytes()
-        .rsplit(|&b| b == b'/')
-        .next();
-    if matches!(name, Some(b"" | b"." | b"..")) {
-        return Err("watchdog_socket path must name a socket file".into());
-    }
-    std::os::unix::net::SocketAddr::from_pathname(path)
-        .map_err(|error| format!("invalid watchdog_socket: {error}"))?;
+    validate_socket_filename(path).map_err(|error| format!("watchdog_socket: {error}"))?;
+    SocketAddr::from_pathname(path).map_err(|error| format!("invalid watchdog_socket: {error}"))?;
     Ok(())
 }
 
@@ -345,19 +337,36 @@ pub(crate) fn validate_key_file_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Check that a credential source names a literal file in the credential directory.
+///
+/// # Errors
+///
+/// Returns an error for NUL bytes, separators, or a non-file component.
 pub(crate) fn validate_credential_source_name(name: &str) -> Result<(), String> {
     if name.contains('\0') {
         return Err(format!(
             "credential source {name:?}: contains NUL byte (not a valid path component)"
         ));
     }
-    let mut components = Path::new(name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(format!(
+    if name.contains('/') || matches!(name, "" | "." | "..") {
+        return Err(format!(
             "credential source {name:?}: must be a single relative path component"
-        )),
+        ));
     }
+    Ok(())
+}
+
+fn validate_credential_keys(keys: &[String]) -> Result<(), String> {
+    validate_ident_list("credential_keys", keys)?;
+    let mut seen = HashSet::with_capacity(keys.len());
+    for key in keys {
+        if !seen.insert(key) {
+            return Err(format!(
+                "credential_keys entry {key:?}: duplicate credential key"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_ident_list(field: &str, keys: &[String]) -> Result<(), String> {
@@ -383,6 +392,17 @@ fn default_true() -> bool {
 /// Tests for exec config parsing and validation.
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_keys_require_distinct_identifiers() {
+        assert!(validate_credential_keys(&["DB_URL".into()]).is_ok());
+        for bad in ["../evil", "/abs", "a/b", "", "A B"] {
+            let err = validate_credential_keys(&[bad.into()]).unwrap_err();
+            assert!(err.contains("identifier"), "key {bad:?}: {err}");
+        }
+        let err = validate_credential_keys(&["DB_URL".into(), "DB_URL".into()]).unwrap_err();
+        assert!(err.contains("duplicate credential key"), "{err}");
+    }
 
     #[test]
     fn credential_socket_requires_path_protocol_and_server_identity() {

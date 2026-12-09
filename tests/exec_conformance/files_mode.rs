@@ -80,6 +80,43 @@ fn files_mode_writes_0600_pointers_and_passthrough() {
 }
 
 #[test]
+fn file_size_limit_stops_projection_before_plaintext_publication() {
+    let dir = common::tmpdir("projection-write-limit");
+    let secrets = dir.join("secrets");
+    std::fs::create_dir(&secrets).unwrap();
+    let keys = common::write_keys_file(&dir, "", &[common::TEST_SK_HEX]);
+    let env = common::write_env_file(&dir, ".env", &[format!("SECRET={}", "x".repeat(4096))]);
+    let config = write_config(
+        &dir,
+        &serde_json::json!({
+            "mode": "files", "keys": [{"file": keys}], "env_files": [env],
+            "secrets_dir": secrets, "overload": true
+        })
+        .to_string(),
+    );
+
+    let mut command = Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            "ulimit -c 0 && ulimit -f 1 && exec \"$@\"",
+            "postmaster-test",
+        ])
+        .arg(env!("CARGO_BIN_EXE_postmaster"))
+        .args(["exec", "--config"])
+        .arg(config)
+        .args(["--", "/bin/false"]);
+    let output = common::bounded_output(command);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("file-size limit"));
+    let entries: Vec<_> = std::fs::read_dir(&secrets)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [postmaster::secret_files::MANAGED_SENTINEL]);
+}
+
+#[test]
 fn files_mode_rejects_pointer_passthrough_collisions_with_cleanup() {
     for reverse in [false, true] {
         let d = common::tmpdir("files-env-collision");

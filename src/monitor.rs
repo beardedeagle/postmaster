@@ -32,33 +32,28 @@
 //!    policy, deliberately not configurable) for the service to die →
 //!    if still alive, `SIGKILL` → wait for death (unbounded: `SIGKILL`
 //!    cannot be blocked or ignored; only a D-state hang can delay it, and
-//!    abandoning cleanup is worse) → `cleanup_written` → exit.
+//!    abandoning cleanup is worse) → cleanup → exit.
 //! 2. Otherwise, if the service is dead (liveness watch: pidfd + `poll`
 //!    on Linux, kqueue `EVFILT_PROC`/`NOTE_EXIT` on macOS, parent-relationship
-//!    checks plus `kill(pid, 0)` as fallback) → `cleanup_written` → exit. This covers natural
+//!    checks plus `kill(pid, 0)` as fallback) → cleanup → exit. This covers natural
 //!    exit, `kill -9`, and crashes.
 //! 3. Otherwise, sleep one tick. Liveness/stop latency adds to cleanup
 //!    latency, never to the grace cap.
 //!
 //! Fork-child discipline (the soundness contract for `launcher.rs`'s
-//! `fork`): the production fork parent is single-threaded at fork time,
-//! so between fork and exit the monitor performs one bounded exception
-//! and otherwise only the async-signal-safe syscall set. The exception:
-//! the inherited `extra` env pairs (plaintext in env mode) are scrubbed
-//! first — `wipe_pair` zeroizes in place, then drops (destructors and
-//! `free()` in the child) — sound only because no other thread exists to
-//! hold a malloc lock; under `cargo test` (multithreaded) test children
-//! fork with an empty `extra`, so no child ever frees there. Otherwise:
-//! no allocation or stdio locks. Supervision uses signal mask/wait ops,
+//! `fork`): the child scrubs the inherited env buffers in place and
+//! retains their allocations until process exit. The monitor stays off the
+//! allocator and stdio locks. Supervision uses signal mask/wait ops,
 //! `pidfd_open`/`poll`/`kevent`, `getppid`, `kill`/`pidfd_send_signal`, `unlinkat`,
 //! `nanosleep`, raw `write(2)` for diagnostics, and `_exit`/`exit_group`.
 //! Managed cleanup also takes the inherited lifecycle lock, reads the fixed
 //! ownership record, and verifies the pinned storage and entries with
 //! descriptor-relative calls before unlinking. The launcher prepares the
-//! names and opens the descriptors before forking.
+//! NUL-terminated names and opens the descriptors before forking.
 //! Exit never runs destructors, atexit handlers, or stdio flushes
 //! (inherited buffers must not flush twice).
 
+use std::ffi::CString;
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -75,7 +70,7 @@ use rustix::runtime_448b8ad740e2a26f::{self as runtime, KernelSigSet};
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd};
 
-use crate::secret_files::cleanup_written;
+use crate::secret_files::cleanup_written_at;
 use crate::watchdog::Managed;
 
 /// Scrub one inherited env pair in place and return the wiped buffers
@@ -84,14 +79,16 @@ use crate::watchdog::Managed;
 /// mode and in files-mode passthrough — and `free()` alone would leave
 /// those bytes in the monitor's mapped pages for its whole life (the
 /// monitor never allocates again, so they would never even be reused).
-/// `into_vec` takes ownership of the existing `OsString` buffer with no
-/// copy, and `zeroize` wipes it in place before the buffers are freed.
+/// `into_vec` takes ownership of the existing `OsString` buffers without
+/// copying, and `zeroize` wipes them in place. The child retains them until exit.
 pub(crate) fn wipe_pair(k: std::ffi::OsString, v: std::ffi::OsString) -> (Vec<u8>, Vec<u8>) {
     use std::os::unix::ffi::OsStringExt;
     let mut kb = k.into_vec();
     let mut vb = v.into_vec();
-    kb.zeroize();
-    vb.zeroize();
+    for buffer in [&mut kb, &mut vb] {
+        buffer.as_mut_slice().zeroize();
+        buffer.spare_capacity_mut().zeroize();
+    }
     (kb, vb)
 }
 
@@ -128,7 +125,7 @@ const ZERO_TIMESPEC: rustix::event::Timespec = rustix::event::Timespec {
 pub(crate) fn run<Fd: AsFd>(
     service_pid: Pid,
     dir_fd: Option<Fd>,
-    names: Vec<String>,
+    names: &[CString],
     managed: Option<&Managed>,
 ) -> ! {
     run_inner(
@@ -146,7 +143,7 @@ pub(crate) fn run<Fd: AsFd>(
 fn run_inner<Fd: AsFd>(
     service_pid: Pid,
     dir_fd: Option<Fd>,
-    names: Vec<String>,
+    names: &[CString],
     grace: Duration,
     poll_interval: Duration,
     service_is_parent: bool,
@@ -157,7 +154,7 @@ fn run_inner<Fd: AsFd>(
     let watch = Watch::new(service_pid, service_is_parent);
     loop {
         if owner_exited(&watch, service_pid, managed.is_some()) {
-            cleanup_and_exit(dir_fd.as_ref(), &names, managed);
+            cleanup_and_exit(dir_fd.as_ref(), names, managed);
         }
         if let Some(sig) = take_pending_stop(&set) {
             // Stop semantics (diverges): forward, bounded grace, SIGKILL
@@ -170,7 +167,7 @@ fn run_inner<Fd: AsFd>(
                     std::thread::sleep(poll_interval);
                 }
             }
-            cleanup_and_exit(dir_fd.as_ref(), &names, managed);
+            cleanup_and_exit(dir_fd.as_ref(), names, managed);
         }
         std::thread::sleep(poll_interval);
     }
@@ -213,14 +210,17 @@ fn wait_for_death(
 /// returns.
 fn cleanup_and_exit<Fd: AsFd>(
     dir_fd: Option<&Fd>,
-    names: &[String],
+    names: &[CString],
     managed: Option<&Managed>,
 ) -> ! {
     if let Some(fd) = dir_fd {
         if let Some(managed) = managed {
             managed.monitor_cleanup(fd, names);
         } else {
-            cleanup_written(fd, names);
+            cleanup_written_at(
+                fd,
+                names.iter().map(|name| (name.as_c_str(), name.as_bytes())),
+            );
         }
     } else if !names.is_empty() {
         // Unreachable from the launcher (names are only tracked in fd

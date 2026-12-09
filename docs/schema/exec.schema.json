@@ -65,6 +65,7 @@
     "credential_keys": {
       "type": "array",
       "default": [],
+      "uniqueItems": true,
       "items": {
         "$ref": "#/$defs/identifier"
       }
@@ -84,7 +85,7 @@
       "default": null
     },
     "watchdog_socket": {
-      "description": "Absolute socket path for managed files or local credential projection.",
+      "description": "Absolute socket path for managed files or local credential projection. Use exec --check to validate the platform's Unix socket path byte limit.",
       "type": ["string", "null"],
       "default": null,
       "pattern": "^/",
@@ -190,14 +191,26 @@
           "secrets_dir": { "type": "string" }
         }
       }
+    },
+    {
+      "if": {
+        "properties": { "watchdog_socket": { "type": "string" } },
+        "required": ["watchdog_socket"]
+      },
+      "then": {
+        "required": ["secrets_dir"],
+        "properties": {
+          "secrets_dir": { "type": "string", "pattern": "^/" }
+        }
+      }
     }
   ],
   "$defs": {
     "identifier": {
       "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])",
       "not": {
-        "pattern": "^(DOTENV_PRIVATE_KEY|POSTMASTER_KEY)(_.+)?$"
+        "pattern": "^(DOTENV_PRIVATE_KEY|POSTMASTER_KEY)(_.+)?(?![\\s\\S])"
       }
     },
     "credential_socket": {
@@ -205,7 +218,12 @@
       "additionalProperties": false,
       "required": ["path", "protocol", "server_uid"],
       "properties": {
-        "path": { "type": "string", "minLength": 1 },
+        "path": {
+          "description": "Relative or absolute Unix socket pathname. Use exec --check on the deployment platform to validate its byte length.",
+          "type": "string",
+          "minLength": 1,
+          "not": { "pattern": "\\u0000|(?:^|/)(?:\\.{1,2})?(?![\\s\\S])" }
+        },
         "protocol": { "enum": ["raw", "framed"] },
         "server_uid": {
           "type": "integer",
@@ -220,7 +238,7 @@
       "not": {
         "enum": [".", ".."]
       },
-      "pattern": "^[^/\\u0000]+$"
+      "pattern": "^[^/\\u0000]+(?![\\s\\S])"
     },
     "key_source": {
       "oneOf": [

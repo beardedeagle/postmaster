@@ -51,7 +51,7 @@ pub(super) fn from_env(namings: &[KeyNaming]) -> Result<KeyRing, String> {
 #[allow(clippy::unwrap_used, clippy::panic, unused_qualifications)]
 mod tests {
     use super::*;
-    use crate::test_util::ENV_LOCK;
+    use crate::test_util::{env_case, run_env_case};
 
     #[test]
     fn is_key_var_name_rules() {
@@ -68,53 +68,30 @@ mod tests {
 
     #[test]
     fn from_env_loads_and_fails_closed() {
-        // from_env reads ALL DOTENV_PRIVATE_KEY* vars from the process
-        // environment and delegates to from_pairs. This is a single test
-        // (not two) because env mutation is global; the shared ENV_LOCK
-        // serializes it against every other env-mutating test. Using a
-        // unique suffix to avoid collision with any ambient vars in the
-        // test runner.
-        //
-        // SAFETY: set_var/remove_var are unsafe on edition 2024 (not
-        // thread-safe). Serialized via the process-wide ENV_LOCK
-        // (crate::test_util) shared by every env-mutating test.
-        let _guard = ENV_LOCK.lock().unwrap();
-        let var_name = "DOTENV_PRIVATE_KEY_TESTFROMENV";
-        let key_hex = "aa".repeat(32);
+        const NAME: &str = "DOTENV_PRIVATE_KEY_TESTFROMENV";
+        if let Some(case) = env_case() {
+            let ring = KeyRing::from_env(&[KeyNaming::Env]);
+            if case == "valid" {
+                let ring = ring.expect("from_env should succeed with a valid key set");
+                let candidates = ring
+                    .candidates(NAME)
+                    .expect("ring should contain the key we set");
+                assert_eq!(candidates.len(), 1, "exactly one candidate expected");
+                assert_eq!(&candidates[0][..], &[0xaa; 32]);
+            } else {
+                assert_eq!(case, "invalid");
+                let err = ring.expect_err("from_env should fail on invalid hex");
+                assert!(err.starts_with("environment:"), "{err}");
+            }
+            return;
+        }
+        run_env_case("valid", |command| {
+            command.env(NAME, "aa".repeat(32));
+        });
+        run_env_case("invalid", |command| {
+            command.env(NAME, "not-valid-hex-at-all");
+        });
 
-        // Positive path: set a valid key, from_env succeeds.
-        unsafe {
-            std::env::set_var(var_name, &key_hex);
-        }
-        let ring = KeyRing::from_env(&[KeyNaming::Env]);
-        unsafe {
-            std::env::remove_var(var_name);
-        }
-        let ring = ring.expect("from_env should succeed with a valid key set");
-        let candidates = ring
-            .0
-            .get(var_name)
-            .expect("ring should contain the key we set");
-        assert_eq!(candidates.len(), 1, "exactly one candidate expected");
-        assert_eq!(&candidates[0][..], &[0xaa; 32]);
-
-        // Negative path: set an invalid hex value, from_env fails closed
-        // with an "environment:" prefixed error.
-        unsafe {
-            std::env::set_var(var_name, "not-valid-hex-at-all");
-        }
-        let err = KeyRing::from_env(&[KeyNaming::Env]);
-        unsafe {
-            std::env::remove_var(var_name);
-        }
-        let err = err.expect_err("from_env should fail on invalid hex");
-        assert!(
-            err.starts_with("environment:"),
-            "expected 'environment:' prefix, got: {err}"
-        );
-
-        // Also verify the from_pairs empty-error path directly: no
-        // DOTENV_PRIVATE_KEY* entries at all should be an error.
         assert!(
             KeyRing::from_pairs(
                 [(
@@ -129,37 +106,26 @@ mod tests {
 
     #[test]
     fn from_env_admits_only_the_required_namings() {
-        // The bundle-ring gap fix: with Bundle required, POSTMASTER_KEY
-        // enters the ring; when it is not required, the same variable is
-        // NOT admitted (least privilege).
-        //
-        // SAFETY: set_var/remove_var are unsafe on edition 2024 (not
-        // thread-safe). Serialized via the process-wide ENV_LOCK
-        // (crate::test_util) shared by every env-mutating test.
-        let _guard = ENV_LOCK.lock().unwrap();
-        let dotenv_var = "DOTENV_PRIVATE_KEY_TESTNAMINGS";
-        let bundle_var = "POSTMASTER_KEY_TESTNAMINGS";
-        let key_hex = "aa".repeat(32);
-        unsafe {
-            std::env::set_var(dotenv_var, &key_hex);
-            std::env::set_var(bundle_var, &key_hex);
+        const DOTENV: &str = "DOTENV_PRIVATE_KEY_TESTNAMINGS";
+        const BUNDLE: &str = "POSTMASTER_KEY_TESTNAMINGS";
+        if env_case().is_none() {
+            run_env_case("both namespaces", |command| {
+                let key = "aa".repeat(32);
+                command.env(DOTENV, &key).env(BUNDLE, &key);
+            });
+            return;
         }
-        let both = KeyRing::from_env(&[KeyNaming::Env, KeyNaming::Bundle]);
-        let bundle_only = KeyRing::from_env(&[KeyNaming::Bundle]);
-        unsafe {
-            std::env::remove_var(dotenv_var);
-            std::env::remove_var(bundle_var);
-        }
+        let both = KeyRing::from_env(&[KeyNaming::Env, KeyNaming::Bundle])
+            .expect("both namings should load");
+        assert!(both.candidates(DOTENV).is_some());
+        assert!(both.candidates(BUNDLE).is_some());
 
-        let both = both.expect("both namings required should load");
-        assert!(both.candidates(dotenv_var).is_some());
-        assert!(both.candidates(bundle_var).is_some());
-
-        let bundle_only = bundle_only.expect("bundle naming alone should load");
+        let bundle_only =
+            KeyRing::from_env(&[KeyNaming::Bundle]).expect("bundle naming should load");
         assert!(
-            bundle_only.candidates(dotenv_var).is_none(),
+            bundle_only.candidates(DOTENV).is_none(),
             "an unrequired naming must not enter the ring"
         );
-        assert!(bundle_only.candidates(bundle_var).is_some());
+        assert!(bundle_only.candidates(BUNDLE).is_some());
     }
 }

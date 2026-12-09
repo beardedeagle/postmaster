@@ -1,5 +1,6 @@
 //! Launcher-side admission and scoped access to the registered generation.
 
+use std::ffi::CString;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -118,7 +119,8 @@ impl Managed {
                 self.verify(&gate, fd).map_err(custody)?,
                 Phase::Preparing | Phase::Armed
             ) {
-                gate.cleanup_names(fd, names).map_err(custody)?;
+                gate.cleanup_names(fd, names.iter().map(String::as_str))
+                    .map_err(custody)?;
             }
             Ok(())
         })();
@@ -146,13 +148,13 @@ impl Managed {
     }
 
     /// Attempt generation-scoped cleanup after verified owner death, without allocating.
-    pub(crate) fn monitor_cleanup(&self, fd: impl AsFd, names: &[String]) {
+    pub(crate) fn monitor_cleanup(&self, fd: impl AsFd, names: &[CString]) {
         let fd = fd.as_fd();
         let result = (|| {
             let gate = self.control.lock()?;
             match self.verify(&gate, fd)? {
                 Phase::Preparing | Phase::Armed | Phase::ReapDead | Phase::ReapAborted => {
-                    gate.cleanup_names(fd, names)
+                    gate.cleanup_names(fd, names.iter().map(CString::as_c_str))
                 }
                 Phase::Idle => Ok(()),
             }

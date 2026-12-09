@@ -37,6 +37,10 @@ jobs:
       - name: Quality gate (fmt, clippy, build, test)
         run: just ci-rust
 
+      - name: Check privileged socket custody on macOS
+        if: runner.os == 'macOS'
+        run: just test-macos-bind-custody
+
       - name: Check watchdog recovery under launchd
         if: runner.os == 'macOS'
         run: just test-launchd-watchdog
