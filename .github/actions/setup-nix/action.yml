@@ -9,11 +9,11 @@ inputs:
   installer-version:
     description: Nix release version to install.
     required: false
-    default: "2.34.7"
+    default: "2.36.0"
   installer-sha256:
     description: sha256 of the official install script for installer-version.
     required: false
-    default: "e9d447ce3d2ff62d7ff9cb6ef401de6fa8acb148839dd00f7271945d7b638b14"
+    default: "8388dfd4d3c3a0c2dc79f764d453eafcc244255f47c93c1958f4775af22f0353"
 
 runs:
   using: composite

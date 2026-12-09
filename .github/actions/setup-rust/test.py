@@ -15,11 +15,11 @@ action_dir = Path(__file__).resolve().parent
 action = (action_dir / "action.yml").read_text()
 bash = Path(sys.argv[1] if len(sys.argv) > 1 else "/bin/bash").resolve()
 tools = {
-    "just": ("Install just", "JUST_VERSION", "1.51.0"),
-    "cargo-deny": ("Install cargo-deny", "CARGO_DENY_VERSION", "0.20.2"),
-    "cargo-audit": ("Install cargo-audit", "CARGO_AUDIT_VERSION", "0.22.2"),
+    "just": ("Install just", "JUST_VERSION", "1.59.0"),
+    "cargo-deny": ("Install cargo-deny", "CARGO_DENY_VERSION", "0.22.3"),
+    "cargo-audit": ("Install cargo-audit", "CARGO_AUDIT_VERSION", "0.23.0"),
     "mdbook": ("Install mdbook", "MDBOOK_VERSION", "0.5.4"),
-    "mdbook-mermaid": ("Install mdbook", "MDBOOK_MERMAID_VERSION", "0.17.0"),
+    "mdbook-mermaid": ("Install mdbook", "MDBOOK_MERMAID_VERSION", "0.17.1"),
 }
 scenarios = (
     "current", "outdated", "broken", "missing", "install-fails", "installed-wrong",
@@ -121,7 +121,7 @@ rust_scenarios = (
     "outdated", "current", "fresh", "targets", "update-fails", "show-fails",
     "target-fails", "missing",
 )
-section = action.split("    - name: Install pinned Rust toolchain\n", 1)[1].split("\n    - name:", 1)[0]
+section = action.split("    - name: Install stable Rust toolchain\n", 1)[1].split("\n    - name:", 1)[0]
 body = textwrap.dedent(section.split("      run: |\n", 1)[1])
 for scenario in rust_scenarios:
     with tempfile.TemporaryDirectory(prefix="postmaster-rustup-") as tmp:

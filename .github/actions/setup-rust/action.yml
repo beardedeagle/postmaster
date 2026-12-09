@@ -1,5 +1,5 @@
 name: Setup Rust and just
-description: Install the pinned Rust toolchain (from rust-toolchain.toml), just, and optional cargo tools.
+description: Install stable Rust with the repository's components, and pinned versions of just and optional Cargo tools.
 
 inputs:
   targets:
@@ -13,7 +13,7 @@ inputs:
   just-version:
     description: just runner version to install (not the Rust compiler version).
     required: false
-    default: "1.51.0"
+    default: "1.59.0"
   install-cargo-deny:
     description: Whether to install cargo-deny.
     required: false
@@ -25,11 +25,11 @@ inputs:
   cargo-deny-version:
     description: cargo-deny version to install.
     required: false
-    default: "0.20.2"
+    default: "0.22.3"
   cargo-audit-version:
     description: cargo-audit version to install.
     required: false
-    default: "0.22.2"
+    default: "0.23.0"
   install-mdbook:
     description: Whether to install mdbook and the mdbook-mermaid preprocessor (docs builds).
     required: false
@@ -41,7 +41,7 @@ inputs:
   mdbook-mermaid-version:
     description: mdbook-mermaid preprocessor version to install.
     required: false
-    default: "0.17.0"
+    default: "0.17.1"
   install-target-dir:
     description: Cargo target directory for tool installation builds.
     required: false
@@ -50,7 +50,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install pinned Rust toolchain
+    - name: Install stable Rust toolchain
       shell: bash
       env:
         RUST_TARGETS: ${{ inputs.targets }}

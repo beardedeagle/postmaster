@@ -6,17 +6,20 @@
     provide local keys, storage, permissions, and service-manager policy.
   '';
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+  # Nixpkgs 26.05 is the last stable series supporting Intel macOS.
+  inputs.nixpkgs-intel-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
   inputs.rust-overlay.url = "github:oxalica/rust-overlay";
   inputs.rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
 
-  outputs = { self, nixpkgs, rust-overlay }:
+  outputs = { self, nixpkgs, nixpkgs-intel-darwin, rust-overlay }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAll = f: nixpkgs.lib.genAttrs systems
         (system:
           let
-            pkgs = import nixpkgs {
+            source = if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs;
+            pkgs = import source {
               inherit system;
               overlays = [ rust-overlay.overlays.default ];
             };

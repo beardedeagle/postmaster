@@ -171,9 +171,13 @@ $ nix build
 $ nix flake check
 ```
 
-The flake exports packages and an overlay. Service-manager bindings live in
-deployment integrations; they must render `exec.json` and configure storage,
-permissions, cleanup, and hardening.
+The flake uses Nixpkgs 26.11 on Linux and Apple Silicon and Nixpkgs 26.05
+on Intel macOS. Upstream support for 26.05 ends December 31, 2026.
+
+The flake exports packages and an overlay. Provide `rust-overlay` before
+applying Postmaster's overlay to a separate nixpkgs import. Service-manager
+bindings live in deployment integrations. They render `exec.json` and configure
+storage, permissions, cleanup, and hardening.
 
 ## License
 
