@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, Stat, Uid};
 
+use crate::config_input::validate_socket_filename;
+
 mod directory;
 mod path;
 mod transaction;
@@ -69,17 +71,7 @@ pub(super) fn prepare_configured(
     endpoints: Vec<(&Path, Option<u32>)>,
 ) -> Result<(PendingBind, Listeners), String> {
     for (path, _) in &endpoints {
-        if path.file_name().is_none_or(|name| {
-            !path
-                .as_os_str()
-                .as_encoded_bytes()
-                .ends_with(name.as_encoded_bytes())
-        }) {
-            return Err(format!(
-                "{}: socket path must end with a socket file name",
-                path.display()
-            ));
-        }
+        validate_socket_filename(path).map_err(|e| format!("{}: {e}", path.display()))?;
         // Clients connect using the configured path, even though staging binds by basename.
         SocketAddr::from_pathname(path)
             .map_err(|e| format!("{}: invalid socket address: {e}", path.display()))?;

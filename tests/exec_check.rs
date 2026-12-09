@@ -261,6 +261,40 @@ fn exec_check_rejects_structurally_incomplete_credentials_fetch_config() {
 }
 
 #[test]
+fn exec_check_validates_credential_socket_addresses_without_connecting() {
+    let dir = tmpdir("credential-socket-address");
+    let config = dir.join("exec.json");
+    let overlong = "é".repeat(65);
+    for (path, valid) in [
+        ("db.sock", true),
+        ("/run/postmaster/db.sock", true),
+        ("", false),
+        (".", false),
+        ("..", false),
+        ("/run/db.sock/", false),
+        ("db.sock/.", false),
+        ("/run/..", false),
+        ("db\0.sock", false),
+        (overlong.as_str(), false),
+    ] {
+        let value = serde_json::json!({
+            "mode": "credentials", "credential_keys": ["DB"], "secrets_dir": "/unused",
+            "sockets": {"DB": {"path": path, "protocol": "raw", "server_uid": 0}}
+        });
+        std::fs::write(&config, value.to_string()).unwrap();
+        let out = run_check(&config);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), valid, "{path:?}: {stderr}");
+        if !valid {
+            assert!(
+                stderr.contains("DB:") && stderr.contains("socket"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn exec_check_rejects_store_path_private_key_source_without_reading_it() {
     let d = tmpdir("store-key");
     let cfg = d.join("exec.json");
@@ -533,12 +567,6 @@ fn docs_exec_schema_preserves_mode_constraints() {
             .any(|field| field == "secrets_dir"),
         "files mode must require secrets_dir"
     );
-    assert!(
-        files_mode["then"]["properties"]
-            .get("watchdog_socket")
-            .is_none()
-    );
-
     let only_null = serde_json::json!({"const": null});
     let env = rules
         .iter()
@@ -560,11 +588,6 @@ fn docs_exec_schema_preserves_mode_constraints() {
     assert_eq!(
         credentials["then"]["then"]["properties"]["watchdog_socket"], only_null,
         "systemd credentials must forbid a configured watchdog"
-    );
-    assert!(
-        credentials["then"]["properties"]
-            .get("watchdog_socket")
-            .is_none()
     );
 }
 

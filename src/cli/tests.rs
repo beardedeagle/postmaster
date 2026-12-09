@@ -224,6 +224,58 @@ fn config_rejects_unknown_fields_in_nested_entry() {
 }
 
 #[test]
+fn config_rejects_duplicate_credential_endpoints() {
+    let entry = r#"{"env_file":".env","key":"DB","env_file_sha256":[]}"#;
+    for duplicate in [
+        r#""/run/db.sock""#,
+        r#""/run/db\u002esock""#,
+        r#""/run/./db.sock""#,
+    ] {
+        let raw = format!(
+            r#"{{"keys":{{"credential":"keys"}},"credentials":{{"/run/db.sock":{entry},{duplicate}:{entry}}}}}"#
+        );
+        let error = serde_json::from_str::<Config>(&raw).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate credential endpoint"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn config_checks_raw_credential_endpoint_paths() {
+    for (path, expected) in [
+        ("db.sock".to_owned(), Some("absolute")),
+        ("/run/db.sock/".to_owned(), Some("socket file name")),
+        ("/run/db.sock/.".to_owned(), Some("socket file name")),
+        ("/run/..".to_owned(), Some("socket file name")),
+        ("/run/db\0.sock".to_owned(), Some("invalid socket address")),
+        (
+            format!("/{}", "a".repeat(128)),
+            Some("invalid socket address"),
+        ),
+        ("/var/run/../run/db.sock".to_owned(), None),
+    ] {
+        let raw = serde_json::json!({
+            "keys": {"credential": "keys"},
+            "credentials": {&path: {"env_file": ".env", "key": "DB", "env_file_sha256": []}}
+        })
+        .to_string();
+        let parsed = serde_json::from_str::<Config>(&raw);
+        if let Some(message) = expected {
+            let error = parsed.unwrap_err();
+            assert!(error.to_string().contains(message), "{path:?}: {error}");
+        } else {
+            let config = parsed.unwrap();
+            assert_eq!(
+                config.credentials.keys().next().unwrap().as_os_str(),
+                &*path
+            );
+        }
+    }
+}
+
+#[test]
 fn parse_unknown_subcommand_fails() {
     let err = parse(&["bogus"]).unwrap_err();
     assert!(err.contains("unknown subcommand"), "{err}");

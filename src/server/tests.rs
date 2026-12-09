@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "linux")]
-use super::activation::validate_inherited_socket;
+use super::activation::{duplicate_inherited_fd, validate_inherited_socket};
 use super::credentials::MAX_READ_BYTES;
 #[cfg(not(target_os = "macos"))]
 use super::process::{verified_id_binary, verify_id_candidate};
@@ -226,18 +226,33 @@ fn peer_user_is_never_an_id_option() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn inherited_fds_must_be_open_listening_stream_sockets() {
+fn inherited_fds_are_copied_and_must_be_open_listening_stream_sockets() {
     use std::os::fd::AsRawFd as _;
-    assert!(validate_inherited_socket(-1).is_err());
+    let duplicate =
+        |fd| duplicate_inherited_fd(fd, 3).and_then(|copy| validate_inherited_socket(fd, copy));
+    assert!(duplicate(-1).is_err());
     let dir = crate::test_util::temp_dir::TestDir::new("inherited-socket");
     let file = fs::File::create(dir.join("regular")).unwrap();
-    assert!(validate_inherited_socket(file.as_raw_fd()).is_err());
+    assert!(duplicate(file.as_raw_fd()).is_err());
     let (stream, _peer) = UnixStream::pair().unwrap();
-    assert!(validate_inherited_socket(stream.as_raw_fd()).is_err());
+    assert!(duplicate(stream.as_raw_fd()).is_err());
     let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-    assert!(validate_inherited_socket(tcp.as_raw_fd()).is_err());
-    let listener = UnixListener::bind(dir.join("listener.sock")).unwrap();
-    validate_inherited_socket(listener.as_raw_fd()).unwrap();
+    assert!(duplicate(tcp.as_raw_fd()).is_err());
+    let path = dir.join("listener.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let first = duplicate(listener.as_raw_fd()).unwrap();
+    let second = duplicate(listener.as_raw_fd()).unwrap();
+    assert_ne!(listener.as_raw_fd(), first.as_raw_fd());
+    assert_ne!(first.as_raw_fd(), second.as_raw_fd());
+    assert!(
+        rustix::io::fcntl_getfd(&first)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    drop((first, second));
+    let _client = UnixStream::connect(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_ok());
 }
 
 #[test]
@@ -356,33 +371,12 @@ fn preflight_rejects_empty_resolved_value() {
 }
 
 #[test]
-fn validate_absolute_paths_rejects_relative() {
-    // Socket and keys paths must be absolute.
-    let mut credentials = std::collections::HashMap::new();
-    credentials.insert(
-        PathBuf::from("relative/key.sock"),
-        Entry {
-            env_file: PathBuf::from("/x/.env"),
-            key: "K".to_string(),
-            env_file_sha256: Vec::new(),
-            peer_user: None,
-            protocol: SocketProtocol::Raw,
-        },
-    );
-    let cfg = Config {
-        keys: KeysSource::File(PathBuf::from("/abs/.env.keys")),
-        credentials,
-    };
-    let err = validate_absolute_paths(&cfg).unwrap_err();
-    assert!(err.contains("absolute"), "{err}");
-
-    // The keys-file leg: a relative keys path is caught too.
-    let cfg2 = Config {
-        keys: KeysSource::File(PathBuf::from("rel/.env.keys")),
-        credentials: std::collections::HashMap::new(),
-    };
-    let err = validate_absolute_paths(&cfg2).unwrap_err();
-    assert!(err.contains("absolute"), "{err}");
+fn daemon_requires_an_absolute_key_file() {
+    let relative = KeysSource::File(PathBuf::from("rel/.env.keys"));
+    let err = validate_absolute_key_path(&relative).unwrap_err();
+    assert!(err.contains("keys file path must be absolute"), "{err}");
+    let absolute = KeysSource::File(PathBuf::from("/abs/.env.keys"));
+    assert!(validate_absolute_key_path(&absolute).is_ok());
 }
 
 #[test]

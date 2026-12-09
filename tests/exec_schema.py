@@ -140,9 +140,26 @@ if set(ramdisk["type"]) != {"string", "null"}:
 
 socket_ref = properties["sockets"]["additionalProperties"]["$ref"]
 socket_path = schema["$defs"][socket_ref.removeprefix("#/$defs/")]["properties"]["path"]
-credential_paths = [("db.sock", True), ("/run/db.sock", True), ("", False)]
+invalid_credential_path = re.compile(socket_path["not"]["pattern"])
+credential_paths = [
+    ("db.sock", True),
+    ("/run/db.sock", True),
+    ("./db.sock", True),
+    ("/run/db.sock\n", True),
+    ("", False),
+    (".", False),
+    ("..", False),
+    ("/run/", False),
+    ("/run/db.sock/.", False),
+    ("/run/..", False),
+    ("db\0.sock", False),
+]
 for path, expected in credential_paths:
-    allowed = socket_path["type"] == "string" and len(path) >= socket_path["minLength"]
+    allowed = (
+        socket_path["type"] == "string"
+        and len(path) >= socket_path["minLength"]
+        and not invalid_credential_path.search(path)
+    )
     if allowed != expected:
         raise AssertionError(f"Unexpected credential socket path result for {path!r}")
 

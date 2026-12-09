@@ -1,5 +1,6 @@
 //! Credential daemon startup and serving-worker coordination.
 
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::thread;
 
@@ -14,7 +15,7 @@ mod process;
 mod protocol;
 
 use activation::prepare_bound_listeners;
-use credentials::{preflight_credentials, validate_absolute_paths};
+use credentials::{preflight_credentials, validate_absolute_key_path};
 
 pub use activation::acquire_listeners;
 pub use credentials::keys_path;
@@ -33,6 +34,8 @@ pub fn log(msg: &str) {
 /// Load keys under the configured source's custody rules, bind sockets, and serve credential requests.
 ///
 /// The caller applies process hardening. Normally runs until process termination.
+/// For socket activation, the daemon serves through its own copies of the
+/// inherited descriptors. The caller retains ownership of the originals.
 /// A single socket is served on the calling thread. Serving workers wait for
 /// the socket transaction to commit before reading credentials.
 ///
@@ -40,13 +43,47 @@ pub fn log(msg: &str) {
 /// Returns startup failures and unwinding panics observed while serving a single
 /// socket or joining workers. Builds with abort-on-panic terminate on a panic.
 pub fn run(args: &Args) -> Result<(), String> {
+    run_with_listeners(args, None)
+}
+
+/// Serve with the listening descriptors owned by the Linux executable.
+///
+/// `args` selects the credential configuration and peer policy.
+/// `listeners` must hold the original, close-on-exec descriptors. The daemon
+/// takes ownership of them and hardens the process before loading secrets.
+///
+/// # Errors
+///
+/// Returns an error if self-binding is requested, any descriptor is not
+/// close-on-exec, or the daemon cannot verify its listeners or start serving.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn run_activated(args: &Args, listeners: Vec<OwnedFd>) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+
+    if args.bind {
+        return Err("activated listeners cannot be used with --bind".into());
+    }
+    for listener in &listeners {
+        let fd = listener.as_raw_fd();
+        let flags = rustix::io::fcntl_getfd(listener)
+            .map_err(|e| format!("fd {fd}: inherited socket: {e}"))?;
+        if !flags.contains(rustix::io::FdFlags::CLOEXEC) {
+            return Err(format!("fd {fd}: inherited socket must be close-on-exec"));
+        }
+    }
+    harden_process();
+    run_with_listeners(args, Some(listeners))
+}
+
+fn run_with_listeners(args: &Args, inherited: Option<Vec<OwnedFd>>) -> Result<(), String> {
     let raw = read_regular_capped(&args.config, rustix::fs::OFlags::empty())?;
     let cfg: Config =
         serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", args.config.display()))?;
     if cfg.credentials.is_empty() {
         return Err("config maps no credentials; nothing to do".into());
     }
-    validate_absolute_paths(&cfg)?;
+    validate_absolute_key_path(&cfg.keys)?;
 
     // The daemon's fetch contract is dotenvx-style env entries only; the
     // bundle adapter is an exec-mode surface, so the ring requires Env
@@ -75,7 +112,10 @@ pub fn run(args: &Args) -> Result<(), String> {
         let (pending, listeners) = prepare_bound_listeners(&cfg, &peer_uids)?;
         (Some(pending), listeners)
     } else {
-        (None, acquire_listeners(&cfg, false, &peer_uids)?)
+        (
+            None,
+            activation::prepare_activated_listeners(&cfg, inherited)?,
+        )
     };
     let single_socket = listeners.len() == 1;
     let mut workers = Vec::with_capacity(listeners.len());

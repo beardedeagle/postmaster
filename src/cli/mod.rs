@@ -4,11 +4,14 @@
 //! Deployment tools provide JSON configuration containing public paths,
 //! key-source names, and projection settings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
 use std::ffi::OsString;
+use std::os::unix::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+
+use crate::config_input::{deserialize_string_map, validate_socket_filename};
 
 mod help;
 
@@ -21,8 +24,35 @@ pub use help::{HELP_CLEANUP, HELP_EXEC, HELP_FETCH, HELP_SETUP, HELP_TOP, HELP_W
 pub struct Config {
     /// Where the .env.keys material comes from.
     pub keys: KeysSource,
-    /// Absolute socket path → what to serve on it.
+    /// Distinct absolute Unix socket paths mapped to the credentials they serve.
+    #[serde(deserialize_with = "deserialize_credentials")]
     pub credentials: HashMap<PathBuf, Entry>,
+}
+
+fn deserialize_credentials<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<PathBuf, Entry>, D::Error> {
+    deserialize_string_map(
+        deserializer,
+        |credentials: &mut HashMap<_, _>, name, entry| {
+            let path = PathBuf::from(name);
+            if !path.is_absolute() {
+                return Err(format!("{path:?}: socket path must be absolute"));
+            }
+            validate_socket_filename(&path).map_err(|error| format!("{path:?}: {error}"))?;
+            SocketAddr::from_pathname(&path)
+                .map_err(|error| format!("{path:?}: invalid socket address: {error}"))?;
+            match credentials.entry(path) {
+                hash_map::Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                    Ok(())
+                }
+                hash_map::Entry::Occupied(slot) => {
+                    Err(format!("duplicate credential endpoint {:?}", slot.key()))
+                }
+            }
+        },
+    )
 }
 
 #[derive(Deserialize, Debug)]
@@ -120,11 +150,8 @@ pub enum Invocation {
         config: PathBuf,
         /// Validate config shape only — no decryption, no exec.
         check: bool,
-        /// Preflight: fail unless EVERY value in every env file
-        /// decrypts. Catches stale keys from a previous rotation cycle
-        /// that are valid hex but no longer match the ciphertext; under
-        /// `strict: false` any skipped/undecryptable value also aborts
-        /// the launch (fail-closed).
+        /// Reject a selected dotenv value that fails to decrypt, even under
+        /// `strict: false`. Dotenv precedence determines which values are selected.
         verify_keys: bool,
         /// Child argv — everything after `--` on the command line.
         argv: Vec<OsString>,

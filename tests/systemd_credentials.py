@@ -208,6 +208,72 @@ def _service(fixture, uid):
     )
 
 
+def _check_socket_activation(fixture, user):
+    binary = fixture / "postmaster"
+    socket = fixture / "work/label.sock"
+    native = fixture.name + "-activation"
+    service_unit = f"{native}.service"
+    socket_unit = f"{native}.socket"
+    systemctl = "/usr/bin/systemctl"
+    units = {
+        service_unit: (
+            "[Service]\nType=exec\nTimeoutStartSec=10s\nTimeoutStopSec=5s\n"
+            f"User={user}\nLoadCredential=keyring:{fixture / 'source.keys'}\n"
+            f"ExecStart={binary} --config {fixture / 'credential-daemon.json'}\n"
+        ),
+        socket_unit: (
+            f"[Socket]\nListenStream={socket}\nSocketMode=0600\nRemoveOnStop=yes\n"
+        ),
+    }
+    with ExitStack() as cleanup:
+        cleanup.callback(_run, systemctl, "daemon-reload")
+        for unit, contents in units.items():
+            path = Path("/run/systemd/system") / unit
+            with path.open("x", encoding="utf-8") as handle:
+                cleanup.callback(path.unlink)
+                handle.write(contents)
+        _run(systemctl, "daemon-reload")
+        cleanup.callback(_run, systemctl, "stop", socket_unit, service_unit)
+        _run(systemctl, "start", socket_unit)
+        before = socket.stat()
+        state = _run(
+            systemctl, "show", "--property=ActiveState", "--value", service_unit,
+            capture_output=True,
+        )
+        if state.stdout.strip() != "inactive":
+            raise RuntimeError("the daemon started before any socket connection")
+        result = _run(binary, "fetch", "--server-uid", "0", socket, capture_output=True, check=False)
+        if result.returncode or result.stdout != VALUE:
+            raise RuntimeError(f"socket-activated daemon could not serve: {result.stderr!r}")
+        _run(systemctl, "is-active", service_unit)
+        after = socket.stat()
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+            raise RuntimeError("socket activation replaced the systemd listener")
+        pid = int(_run(
+            systemctl, "show", "--property=MainPID", "--value", service_unit,
+            capture_output=True,
+        ).stdout)
+        descriptors = Path(f"/proc/{pid}/fd")
+        listener = (descriptors / "3").readlink()
+        matching = []
+        for fd in descriptors.iterdir():
+            try:
+                if fd.readlink() == listener:
+                    matching.append(fd.name)
+            except FileNotFoundError:
+                # The daemon can close an accepted connection during enumeration.
+                continue
+        if not str(listener).startswith("socket:[") or matching != ["3"]:
+            raise RuntimeError(f"expected one inherited listener at fd 3, found {matching}")
+        info = Path(f"/proc/{pid}/fdinfo/3").read_text(encoding="utf-8")
+        flags = next(
+            int(line.split()[1], 8) for line in info.splitlines() if line.startswith("flags:")
+        )
+        if not flags & os.O_CLOEXEC:
+            raise RuntimeError("the inherited listener is not close-on-exec")
+    print("systemd socket activation: fetch used a single close-on-exec listener", flush=True)
+
+
 def _bind_config(fixture, sockets):
     env_file = fixture / ".env"
     digest = hashlib.sha256(env_file.read_bytes()).hexdigest()
@@ -417,6 +483,7 @@ def _main(binary):
             _run(
                 "/usr/bin/journalctl", "--no-pager", "-o", "cat", "-u", unit, check=True
             )
+        _check_socket_activation(fixture, user)
         _check_bound_peer(fixture, identity, fixture / "fresh-parent")
         _check_bound_peer(fixture, identity, fixture / "fresh-parent", existing_mode=0o711)
         _check_existing_search_access(fixture, identity)

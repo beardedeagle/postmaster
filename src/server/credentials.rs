@@ -90,24 +90,14 @@ pub fn keys_path(source: &KeysSource) -> Result<PathBuf, String> {
     }
 }
 
-/// Enforce the absoluteness the config type docs promise: a CWD-relative
-/// socket or keys path would resolve against whatever directory the
-/// daemon happened to start in.
-pub(super) fn validate_absolute_paths(cfg: &Config) -> Result<(), String> {
-    for path in cfg.credentials.keys() {
-        if !path.is_absolute() {
-            return Err(format!(
-                "{}: socket path must be absolute (fail closed)",
-                path.display()
-            ));
-        }
-    }
-    if let KeysSource::File(p) = &cfg.keys
-        && !p.is_absolute()
+/// Reject a file key source whose location depends on the daemon's working directory.
+pub(super) fn validate_absolute_key_path(source: &KeysSource) -> Result<(), String> {
+    if let KeysSource::File(path) = source
+        && !path.is_absolute()
     {
         return Err(format!(
             "{}: keys file path must be absolute (fail closed)",
-            p.display()
+            path.display()
         ));
     }
     Ok(())

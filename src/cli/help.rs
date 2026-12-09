@@ -41,9 +41,9 @@ files, or credential pointers, and replaces the launcher with the command.\n\n\
 OPTIONS:\n  \
 --config <path>  Exec config JSON (required)\n  \
 --check          Validate config shape only, no decryption, no exec\n  \
---verify-keys    Preflight: fail unless EVERY value in every env file decrypts;\n                  \
-under `strict:false` any skipped/undecryptable value also aborts\n                  \
-the launch (fail-closed); cannot be combined with --check\n  \
+--verify-keys    Abort if a selected dotenv value fails to decrypt, even\n                  \
+under `strict:false`. Uses normal dotenv precedence.\n                  \
+Cannot be combined with --check.\n  \
 -- <command>     Everything after `--` is the child argv (required unless --check)\n\n\
 The config selects mode (env/files/credentials) and its required fields.\n\
 Env and files modes need key sources and artifact paths. Credentials mode\n\

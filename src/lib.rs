@@ -4,8 +4,11 @@
 //! logic to tests without launching the binary entry point.
 
 mod aad;
+#[cfg(target_os = "linux")]
+mod activation_fds;
 pub mod adapter;
 pub mod cli;
+mod config_input;
 pub mod exec_config;
 pub mod keys;
 pub mod launcher;
