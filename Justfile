@@ -65,6 +65,31 @@ test-nix-systemd-watchdog:
     package=$(nix build --no-link --print-out-paths .#postmaster)
     sudo -n python3 tests/systemd_watchdog.py "$package/bin/postmaster"
 
+# Exercise privileged socket ownership handoffs and rollback on macOS.
+test-macos-bind-custody:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test_binary=$(cargo +{{stable_toolchain}} test --locked --lib --no-run \
+        --message-format=json-render-diagnostics | python3 -c '
+    import json
+    import sys
+
+    (test_binary,) = (
+        artifact["executable"] for artifact in map(json.loads, sys.stdin)
+        if artifact["reason"] == "compiler-artifact"
+        and artifact["target"]["name"] == "postmaster"
+        and artifact["profile"]["test"]
+        and artifact.get("executable")
+    )
+    print(test_binary)
+    ')
+    test_name=server::tests::socket_binding::socket_bind_preserves_access_and_rolls_back_the_set
+    if [[ $("$test_binary" --list --exact "$test_name") != "$test_name: test"* ]]; then
+        echo "Socket custody test was not found: $test_name" >&2
+        exit 1
+    fi
+    sudo -n "$test_binary" --exact "$test_name"
+
 # Exercise watchdog recovery in the current macOS user's launchd domain.
 test-launchd-watchdog:
     #!/usr/bin/env bash
@@ -106,7 +131,7 @@ docs-serve:
 
 # Markdown rules and ignores live in .markdownlint-cli2.jsonc; pin the linter version.
 lint-md:
-    npx --yes markdownlint-cli2@0.23.2 "**/*.md"
+    npx --yes markdownlint-cli2@0.24.2 "**/*.md"
 
 # =============================================================================
 # Dependency policy
